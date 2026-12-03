@@ -8,6 +8,13 @@ alias gsha='git rev-parse HEAD'
 alias gundo='git reset --soft HEAD^'
 alias gsnut='git status --short --untracked-files=no'
 
+# List git-tracked files longer than N lines (default 500), longest first
+gfl() {
+    git ls-files -z | xargs -0 wc -l 2>/dev/null |
+        awk -v n="${1:-500}" '$2 != "total" && $1 > n' |
+        sort -rn
+}
+
 gppr() {
     local branch
     branch=$(git branch --show-current) || return
