@@ -75,10 +75,6 @@ plugins=(
     aliases
     autoenv
     common-aliases
-    isodate
-    python
-    systemd
-    ubuntu
     uv
     tmux
 )
