@@ -15,6 +15,16 @@ description: >-
   instead of `cd ../../sw/app.metrics`, do
   `cd /home/braddavi/Code/half_u_clock/sw/app.metrics`.
 
+## Avoiding approval prompts
+
+- Write and change files only with the `create` and `edit` tools. Never use
+  `sed -i`, `cat > file <<EOF`, `tee`, or `echo > file` to modify files.
+- For anything beyond a simple command (inline Python, PowerShell, loops,
+  multi-step logic), `create` a script in `.scratch/` and run it instead of
+  inlining it in the shell command.
+- Avoid `for`/`while`/`case` loops and `$(...)`/backtick command substitution in
+  shell commands; use `grep -rl`, `git grep`, pipes, or a `.scratch/` script.
+
 ## Python venv
 
 - **Activate the venv BEFORE `cd`-ing into a subdirectory**, not after. The venv

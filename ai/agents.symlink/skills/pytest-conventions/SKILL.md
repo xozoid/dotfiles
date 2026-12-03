@@ -101,6 +101,34 @@ If one test loops over cases or checks several unrelated outcomes after the same
 setup, move the setup to a fixture and write one test per outcome. Use
 parametrize when the outcomes differ only by data.
 
+Parametrized cases must share their asserts. An `if`/`else` on a parameter in
+the test body, or rows that check different things (one returns, one raises),
+means the cases are separate tests. Split them, and move the shared Arrange or
+builder into a fixture or a private `_helper` function.
+
+```python
+# Bad
+@pytest.mark.parametrize("over_limit", [False, True])
+def test_write_cell_limit(over_limit: bool) -> None:
+    if over_limit:
+        with pytest.raises(ValueError):
+            write(LIMIT + 1)
+    else:
+        assert read(write(LIMIT)) == LIMIT
+
+
+# Good
+def test_write_at_cell_limit() -> None:
+    content = write(LIMIT)
+
+    assert read(content) == LIMIT
+
+
+def test_write_over_cell_limit_raises() -> None:
+    with pytest.raises(ValueError):
+        write(LIMIT + 1)
+```
+
 ### Deduplicating Arrange with fixtures
 
 When multiple tests share the same setup, extract it into a fixture instead of
@@ -164,13 +192,22 @@ same thing locally.
 Request a fixture as a test parameter. Use `@pytest.mark.usefixtures` only for
 fixtures needed for a side effect whose value the test never reads.
 
-### Test data in files
+### Test data: inline short, files for long
 
-Put multiline input data (TOML, CSV, JSON, HTML, config files) in files under
-`tests/data/<topic>/`, one file per case, named after the case
+Put short input (about 20 lines or fewer, TOML, CSV, JSON, HTML, AsciiDoc,
+source text) inline in the test, so the reader never has to trace between the
+test and a data file. Write it as a triple-quoted string that starts with `"""\`
+(see the `multiline-strings` skill), or write it to the temporary directory with
+the `write_tree` fixture when the test needs files.
+
+Put longer input, or input where a multi-file directory layout is the point, in
+files under `tests/data/<topic>/`, one file per case, named after the case
 (`bad_format.toml`, `missing_config.toml`). Load them in the test or a fixture.
-Don't embed multiline strings in test modules or build the data in code when a
-file would do.
+When the data is long, don't build it in code when a file would do.
+
+When a value in the data is derived (offsets, line numbers), generate the text
+from the expected values or compute the expectation instead of hard-coding
+numbers that must be counted by hand.
 
 ## Import rules
 
