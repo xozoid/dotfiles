@@ -1,0 +1,15 @@
+#!/bin/sh
+# Alpha sort json by keys then prettier it
+# Uses a swap mechanic and backs up to FILE.bak
+
+set -e
+
+FILE=$1
+if [ -z "$FILE" ] || [ ! -f "$FILE" ]; then
+  echo "usage: $0 FILE.json" >&2
+  exit 1
+fi
+
+cp "$FILE" "$FILE.bak"
+jq -S 'walk(if type == "array" then sort else . end)' "$FILE" | npx prettier --parser json >"$FILE.new"
+mv "$FILE.new" "$FILE"
