@@ -1,7 +1,7 @@
 #!/bin/sh
 set -e
 
-sudo apt-get install python3.12-venv -y
+sudo apt-get install python3-venv python3-pip -y
 curl -fsSL -o /tmp/get-platformio.py https://raw.githubusercontent.com/platformio/platformio-core-installer/master/get-platformio.py
 python3 /tmp/get-platformio.py
 

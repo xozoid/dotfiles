@@ -1,17 +1,58 @@
 #!/usr/bin/env bash
 #
 # Run all dotfiles installers.
+#
+# Each installer is skipped if it last succeeded within 24 hours.
+# Pass --force to run everything regardless.
 
 set -e
 
 DOTFILES=$HOME/.dotfiles
+LOG=$DOTFILES/install.log
+SKIP_WINDOW=$((24 * 60 * 60))
 
-sudo apt update
+# SEL-only steps read SEL_* variables from here
+[ -f "$HOME/.localrc" ] && . "$HOME/.localrc"
 
-# find the installers and run them iteratively
-for file in $(find -H "$DOTFILES" -maxdepth 2 -name "install.sh" -not -path "*.git*")
+force=false
+[ "$1" = "--force" ] && force=true
+
+log() {
+  printf '%s %s %s %s\n' "$(date -Iseconds)" "$(date +%s)" "$1" "$2" >> "$LOG"
+}
+
+# Log line format: <iso-time> <epoch> <status> <installer>
+last_success() {
+  [ -f "$LOG" ] || return 0
+  awk -v f="$1" '$3 == "ok" && $4 == f {t = $2} END {print t}' "$LOG"
+}
+
+ran_apt_update=false
+now=$(date +%s)
+
+# find the installers and run them in sorted order
+for file in $(find -H "$DOTFILES" -maxdepth 2 -name "install.sh" -not -path "*.git*" | sort)
 do
-  printf "\r\033[00;34mRunning ${file}\033[0m\n"
-  sh -e -c "${file}"
+  name=${file#"$DOTFILES"/}
+  last=$(last_success "$name")
+  if ! $force && [ -n "$last" ] && [ $((now - last)) -lt $SKIP_WINDOW ]; then
+    printf "\r\033[00;33mSkipping ${name} (ran $(( (now - last) / 3600 ))h ago)\033[0m\n"
+    log skip "$name"
+    continue
+  fi
+
+  if ! $ran_apt_update; then
+    sudo apt update
+    ran_apt_update=true
+  fi
+
+  printf "\r\033[00;34mRunning ${name}\033[0m\n"
+  if sh -e -c "${file}"; then
+    log ok "$name"
+  else
+    log fail "$name"
+    printf "\r\033[00;31mFailed ${name}\033[0m\n"
+    exit 1
+  fi
 done
 printf "\r\033[00;34mAll done\033[0m\n"

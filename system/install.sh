@@ -1,0 +1,51 @@
+#!/bin/sh
+set -e
+
+is_installed() {
+  dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q "install ok installed"
+}
+
+sudo timedatectl set-timezone America/Los_Angeles
+
+# SEL domain only
+if [ -n "${SEL_AD_DOMAIN:-}" ] && grep -qE "^search .*$SEL_AD_DOMAIN" /etc/resolv.conf; then
+  if ! is_installed code; then
+    # The .deb also registers Microsoft's apt repo for future updates
+    tmp=$(mktemp --suffix=.deb)
+    curl -fsSL -o "$tmp" "https://update.code.visualstudio.com/latest/linux-deb-x64/stable"
+    sudo apt install -y "$tmp"
+    rm -f "$tmp"
+  fi
+
+  # Static IP on the ethernet NIC that isn't on the corporate network
+  corp_nic=$(resolvectl domain 2>/dev/null | sed -nE "s/^Link [0-9]+ \\(([^)]+)\\):.*$SEL_AD_DOMAIN.*/\\1/p" | head -n1)
+  lab_nic=$(nmcli -t -f DEVICE,TYPE device | awk -F: -v corp="$corp_nic" '$2 == "ethernet" && $1 != corp {print $1}')
+  if [ -n "$corp_nic" ] && [ "$(echo "$lab_nic" | grep -c .)" -eq 1 ]; then
+    nm_yaml=/etc/netplan/01-network-manager-all.yaml
+    if [ -f "$nm_yaml" ]; then
+      sudo chmod 600 "$nm_yaml"
+    fi
+    con=$(nmcli -t -f NAME con show | while read -r name; do
+      [ "$(nmcli -g connection.interface-name con show "$name")" = "$lab_nic" ] && echo "$name"
+    done | head -n1)
+    if [ -z "$con" ]; then
+      con="static-$lab_nic"
+      sudo nmcli con add type ethernet ifname "$lab_nic" con-name "$con"
+    fi
+    sudo nmcli con mod "$con" ipv4.method manual ipv4.addresses "$SEL_LAB_IP" \
+      ipv4.gateway "" ipv4.never-default yes ipv6.method disabled
+    # A Netplan profile can inherit dhcp4 from an earlier YAML file.
+    if [ "$con" = "netplan-$lab_nic" ]; then
+      sudo netplan set --origin-hint 99-dotfiles-lab "ethernets.$lab_nic.dhcp4=false"
+      sudo netplan generate
+      sudo nmcli con reload
+    fi
+    if [ "$(nmcli -g ipv4.method con show "$con")" != manual ]; then
+      printf 'Lab profile %s did not retain its static IPv4 configuration\n' "$con" >&2
+      exit 1
+    fi
+    if [ "$(nmcli -g WIRED-PROPERTIES.CARRIER device show "$lab_nic")" = on ]; then
+      sudo nmcli con up "$con" ifname "$lab_nic"
+    fi
+  fi
+fi
