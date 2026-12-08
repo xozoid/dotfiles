@@ -1,6 +1,6 @@
 [user]
   name = Xenon Ollie Zoidberg
-  email = xoz@zoidberg.tech
+  email = git@zoidberg.tech
   signingkey = 1E125F84304A7207C6DD736E8A1351ABE3517216
 [hub]
   protocol = https
