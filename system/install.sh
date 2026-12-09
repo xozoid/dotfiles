@@ -7,6 +7,11 @@ is_installed() {
 
 sudo timedatectl set-timezone America/Los_Angeles
 
+# Serial port access without sudo (takes effect at next login)
+if ! id -nG "$USER" | tr ' ' '\n' | grep -qx dialout; then
+  sudo usermod -aG dialout "$USER"
+fi
+
 # SEL domain only
 if [ -n "${SEL_AD_DOMAIN:-}" ] && grep -qE "^search .*$SEL_AD_DOMAIN" /etc/resolv.conf; then
   if ! is_installed code; then
