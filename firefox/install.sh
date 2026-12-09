@@ -22,26 +22,6 @@ fi
 
 # SEL domain only
 if [ -n "${SEL_AD_DOMAIN:-}" ] && grep -qE "^search .*$SEL_AD_DOMAIN" /etc/resolv.conf; then
-  if ! snap list chromium >/dev/null 2>&1; then
-    sudo snap install chromium
-  fi
-
-  # Chromium proxy PAC as a managed policy, so every launch path (incl. PWAs) gets it.
-  # Snap Chromium reads managed policies from $SNAP_DATA/policies.
-  POLICY_DIR=/var/snap/chromium/current/policies/managed
-  sudo mkdir -p "$POLICY_DIR"
-  sudo tee "$POLICY_DIR/proxy.json" >/dev/null <<EOF
-{
-  "ProxySettings": {
-    "ProxyMode": "pac_script",
-    "ProxyPacUrl": "$SEL_PAC_URL"
-  }
-}
-EOF
-  sudo chmod 644 "$POLICY_DIR/proxy.json"
-  # Replaced by the policy above
-  rm -f "$HOME/.local/share/applications/chromium_chromium.desktop"
-
   # The corporate proxy authenticates each site by redirecting through its auth origin.
   # Firefox's Total Cookie Protection partitions that cookie per site, so cross-site assets
   # (e.g. github.githubassets.com) never authenticate. Allow its cookies unpartitioned,
