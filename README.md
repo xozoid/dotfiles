@@ -35,9 +35,14 @@ There's a few special files in the hierarchy.
   `script/install`. To avoid being loaded automatically, its extension is `.sh`,
   not `.zsh`. Installers run in sorted order, are logged to `install.log`, and
   are skipped if they succeeded within the last 24 hours (`script/install
-  --force` runs them all). Work-network steps run only when `~/.localrc` (which
-  `script/install` sources) exports `SEL_AD_DOMAIN` and the related `SEL_*`
+  --force` runs them all). Platform checks live in `script/env.sh`, which every
+  installer sources so it also works when run alone. It loads `~/.localrc` and
+  exports `IS_WSL` and `IS_SEL`. Work-network steps run only when
+  `~/.localrc` exports `SEL_AD_DOMAIN` and the related `SEL_*`
   values.
+- **topic/.nowsl**: A topic containing a `.nowsl` file is skipped on WSL: its
+  `install.sh` isn't run and its `*.symlink`/`*.config_symlink` files aren't
+  linked. Use it for desktop or hardware topics that belong on the Windows side.
 - **topic/\*.symlink**: Any file ending in `*.symlink` gets symlinked into your
   `$HOME`. This is so you can keep all of those versioned in your dotfiles but
   still keep those autoloaded files in your home directory. These get symlinked

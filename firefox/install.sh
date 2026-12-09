@@ -1,5 +1,6 @@
 #!/bin/sh
 set -e
+. "$(dirname "$0")/../script/env.sh"
 
 is_installed() {
   dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q "install ok installed"
@@ -21,7 +22,7 @@ if ! snap list firefox >/dev/null 2>&1; then
 fi
 
 # SEL domain only
-if [ -n "${SEL_AD_DOMAIN:-}" ] && grep -qE "^search .*$SEL_AD_DOMAIN" /etc/resolv.conf; then
+if [ -n "$IS_SEL" ]; then
   # The corporate proxy authenticates each site by redirecting through its auth origin.
   # Firefox's Total Cookie Protection partitions that cookie per site, so cross-site assets
   # (e.g. github.githubassets.com) never authenticate. Allow its cookies unpartitioned,

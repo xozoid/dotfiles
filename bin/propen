@@ -3,6 +3,7 @@
 # Opens a pull request in the browser at the remote's URL: propen 750
 #
 set -e
+. "$(dirname "$0")/../script/env.sh"
 
 if [ $# -ne 1 ]; then
     echo "usage: propen PR-NUMBER" >&2
@@ -30,4 +31,9 @@ if [ -z "$WAYLAND_DISPLAY" ] && [ -S "$XDG_RUNTIME_DIR/wayland-0" ]; then
     export WAYLAND_DISPLAY=wayland-0
 fi
 
-xdg-open "$url/pull/$1"
+if [ -n "$IS_WSL" ]; then
+    # explorer.exe exits nonzero even when it opens the URL
+    explorer.exe "$url/pull/$1" || true
+else
+    xdg-open "$url/pull/$1"
+fi

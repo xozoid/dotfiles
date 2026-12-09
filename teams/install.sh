@@ -1,8 +1,9 @@
 #!/bin/sh
 set -e
+. "$(dirname "$0")/../script/env.sh"
 
 # SEL domain only: Chromium hosts the Teams PWA
-if [ -n "${SEL_AD_DOMAIN:-}" ] && grep -qE "^search .*$SEL_AD_DOMAIN" /etc/resolv.conf; then
+if [ -n "$IS_SEL" ]; then
   if ! snap list chromium >/dev/null 2>&1; then
     sudo snap install chromium
   fi

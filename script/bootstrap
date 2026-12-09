@@ -118,6 +118,12 @@ link_file() {
   fi
 }
 
+. "$DOTFILES_ROOT/script/env.sh"
+
+skip_on_wsl() {
+  [ -n "$IS_WSL" ] && [ -f "$(dirname "$1")/.nowsl" ]
+}
+
 install_dotfiles() {
   info "installing dotfiles"
 
@@ -126,11 +132,13 @@ install_dotfiles() {
   local overwrite_all=false backup_all=false skip_all=false
 
   for src in $(find -H "$DOTFILES_ROOT" -maxdepth 2 -name "*.symlink" -not -path "*.git*"); do
+    skip_on_wsl "$src" && continue
     dst="$HOME/.$(basename "${src%.*}")"
     link_file "$src" "$dst"
   done
 
   for src in $(find -H "$DOTFILES_ROOT" -maxdepth 2 -name "*.config_symlink" -not -path "*.git*"); do
+    skip_on_wsl "$src" && continue
     dst="$HOME/.config/$(basename "${src%.*}")"
     link_file "$src" "$dst"
   done

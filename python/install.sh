@@ -1,11 +1,12 @@
 #!/bin/sh
 set -e
+. "$(dirname "$0")/../script/env.sh"
 
 sudo apt install curl -y
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
 # SEL domain: use the Artifactory PyPI mirror
-if [ -n "${SEL_AD_DOMAIN:-}" ] && grep -qE "^search .*$SEL_AD_DOMAIN" /etc/resolv.conf; then
+if [ -n "$IS_SEL" ]; then
   PYPI_MIRROR="$SEL_PYPI_MIRROR"
 
   mkdir -p "$HOME/.config/pip"

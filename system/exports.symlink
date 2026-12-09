@@ -4,8 +4,21 @@ export DOTFILES="$HOME/.dotfiles"
 # Editor
 export EDITOR='nvim'
 
-# Git credential store
-export GCM_CREDENTIAL_STORE=secretservice
+# Sets IS_WSL and IS_SEL for everything launched from this shell
+. "$DOTFILES/script/env.sh"
+
+# Linux desktop only: WSL uses Windows' credential store and browser
+if [ -z "$IS_WSL" ]; then
+  # Git credential store
+  export GCM_CREDENTIAL_STORE=secretservice
+
+  # SSH/tmux shells lack the desktop's XDG_DATA_DIRS, so xdg-open can't find the
+  # snap Firefox entry and opens URLs in a text editor.
+  case ":$XDG_DATA_DIRS:" in
+    *:/var/lib/snapd/desktop:*) ;;
+    *) export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:/var/lib/snapd/desktop" ;;
+  esac
+fi
 
 # Locale
 export LC_ALL=en_US.UTF-8
@@ -22,13 +35,6 @@ export MANPATH="/usr/local/man:/usr/local/mysql/man:/usr/local/git/man:$MANPATH"
 
 # Go
 export PATH="/usr/local/go/bin:$HOME/go/bin:$PATH"
-
-# SSH/tmux shells lack the desktop's XDG_DATA_DIRS, so xdg-open can't find the
-# snap Firefox entry and opens URLs in a text editor.
-case ":$XDG_DATA_DIRS:" in
-  *:/var/lib/snapd/desktop:*) ;;
-  *) export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:/var/lib/snapd/desktop" ;;
-esac
 
 FNM_PATH="$HOME/.local/share/fnm"
 if [ -d "$FNM_PATH" ]; then

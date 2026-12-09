@@ -3,6 +3,7 @@
 # Opens a Jira issue in the browser: jopen RDTL-658
 #
 set -e
+. "$(dirname "$0")/../script/env.sh"
 
 if [ $# -ne 1 ]; then
     echo "usage: jopen ISSUE-KEY" >&2
@@ -28,4 +29,10 @@ if [ -z "$WAYLAND_DISPLAY" ] && [ -S "$XDG_RUNTIME_DIR/wayland-0" ]; then
     export WAYLAND_DISPLAY=wayland-0
 fi
 
-xdg-open "${server%/}/browse/$key"
+url="${server%/}/browse/$key"
+if [ -n "$IS_WSL" ]; then
+    # explorer.exe exits nonzero even when it opens the URL
+    explorer.exe "$url" || true
+else
+    xdg-open "$url"
+fi

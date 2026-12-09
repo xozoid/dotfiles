@@ -4,6 +4,7 @@
 #
 # Each installer is skipped if it last succeeded within 24 hours.
 # Pass --force to run everything regardless.
+# On WSL, topics containing a .nowsl file are always skipped.
 
 set -e
 
@@ -11,8 +12,7 @@ DOTFILES=$HOME/.dotfiles
 LOG=$DOTFILES/install.log
 SKIP_WINDOW=$((24 * 60 * 60))
 
-# SEL-only steps read SEL_* variables from here
-[ -f "$HOME/.localrc" ] && . "$HOME/.localrc"
+. "$DOTFILES/script/env.sh"
 
 force=false
 [ "$1" = "--force" ] && force=true
@@ -34,6 +34,11 @@ now=$(date +%s)
 for file in $(find -H "$DOTFILES" -maxdepth 2 -name "install.sh" -not -path "*.git*" | sort)
 do
   name=${file#"$DOTFILES"/}
+  if [ -n "$IS_WSL" ] && [ -f "$(dirname "$file")/.nowsl" ]; then
+    printf "\r\033[00;33mSkipping ${name} (not for WSL)\033[0m\n"
+    continue
+  fi
+
   last=$(last_success "$name")
   if ! $force && [ -n "$last" ] && [ $((now - last)) -lt $SKIP_WINDOW ]; then
     printf "\r\033[00;33mSkipping ${name} (ran $(( (now - last) / 3600 ))h ago)\033[0m\n"

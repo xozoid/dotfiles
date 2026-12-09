@@ -1,19 +1,31 @@
 #!/bin/sh
 set -e
+. "$(dirname "$0")/../script/env.sh"
 
 is_installed() {
   dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q "install ok installed"
 }
 
-sudo timedatectl set-timezone America/Los_Angeles
+# ~/.exports sets LC_ALL=en_US.UTF-8; minimal images (e.g. WSL) only ship C.utf8
+if ! locale -a | grep -qix 'en_US.utf8'; then
+  sudo locale-gen en_US.UTF-8
+fi
 
-# Serial port access without sudo (takes effect at next login)
+# Serial port access without sudo (takes effect at next login). On WSL this
+# covers USB devices attached with usbipd.
 if ! id -nG "$USER" | tr ' ' '\n' | grep -qx dialout; then
   sudo usermod -aG dialout "$USER"
 fi
 
+# WSL inherits the time zone from Windows and has no lab NIC
+if [ -n "$IS_WSL" ]; then
+  exit 0
+fi
+
+sudo timedatectl set-timezone America/Los_Angeles
+
 # SEL domain only
-if [ -n "${SEL_AD_DOMAIN:-}" ] && grep -qE "^search .*$SEL_AD_DOMAIN" /etc/resolv.conf; then
+if [ -n "$IS_SEL" ]; then
   if ! is_installed code; then
     # The .deb also registers Microsoft's apt repo for future updates
     tmp=$(mktemp --suffix=.deb)

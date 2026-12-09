@@ -1,2 +1,9 @@
 # Pipe my public key to my clipboard.
-alias pubkey="more ~/.ssh/id_ed25519.pub | wl-copy | echo '=> Public key copied to pasteboard.'"
+pubkey() {
+  if command -v clip.exe >/dev/null 2>&1; then
+    clip.exe <~/.ssh/id_ed25519.pub
+  else
+    wl-copy <~/.ssh/id_ed25519.pub
+  fi
+  echo '=> Public key copied to pasteboard.'
+}

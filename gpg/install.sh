@@ -1,9 +1,22 @@
 #!/bin/sh
 set -e
 
-sudo apt install scdaemon pcscd libccid libu2f-udev pcsc-tools yubikey-manager -y
+# On WSL, attach the YubiKey with usbipd (usbipd attach --wsl --busid <id>)
+# FIDO udev rules come from systemd's 60-fido-id.rules (libu2f-udev is gone in 26.04)
+sudo apt install scdaemon pcscd libccid pcsc-tools yubikey-manager -y
 
 sudo systemctl enable --now pcscd.socket
+
+# polkit only lets "active" local sessions use pcscd; WSL and SSH shells aren't
+sudo tee /etc/polkit-1/rules.d/50-dotfiles-pcscd.rules >/dev/null <<EOF
+polkit.addRule(function (action, subject) {
+  if ((action.id == "org.debian.pcsc-lite.access_pcsc" ||
+       action.id == "org.debian.pcsc-lite.access_card") &&
+      subject.user == "$(id -un)") {
+    return polkit.Result.YES;
+  }
+});
+EOF
 
 # gpg's built-in CCID driver and pcscd fight over the reader, so route gpg through pcscd
 mkdir -p "$HOME/.gnupg"
@@ -14,7 +27,7 @@ grep -qxF 'disable-ccid' "$HOME/.gnupg/scdaemon.conf" 2>/dev/null ||
 gpgconf --kill scdaemon gpg-agent
 
 # Public key, trusted ultimately; the secret part lives on a smartcard
-KEY_URL=https://zoidberg.tech/public.asc
+KEY_URL=https://github.com/xozoid.gpg
 key=$(mktemp)
 curl -fsSL "$KEY_URL" -o "$key"
 gpg --batch --import "$key"
