@@ -1,7 +1,9 @@
 #!/bin/sh
 set -e
 
-sudo apt install flameshot -y
+sudo apt install flatpak -y
+flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+flatpak install -y flathub org.flameshot.Flameshot
 
 case ":${XDG_CURRENT_DESKTOP:-}:" in
   *:GNOME:*) ;;
@@ -21,7 +23,7 @@ def write(settings, key, value):
     if not settings.set_value(key, value):
         raise SystemExit(f"Could not write {settings.props.schema_id} {key}")
 
-for key, value in (("name", "Flameshot"), ("command", "flameshot gui"), ("binding", "Print")):
+for key, value in (("name", "Flameshot"), ("command", "flatpak run org.flameshot.Flameshot gui"), ("binding", "Print")):
     write(shortcut, key, GLib.Variant("s", value))
 paths = media.get_strv("custom-keybindings")
 if path not in paths:
