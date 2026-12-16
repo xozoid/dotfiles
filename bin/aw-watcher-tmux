@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Send ActivityWatch heartbeats for the active tmux pane."""
+
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import subprocess
+import sys
+import time
+from collections.abc import Mapping
+from typing import cast
+
+_PANE_FORMAT = (
+    "#{session_name}\t#{window_name}\t#{pane_current_path}\t#{pane_current_command}"
+)
+_CLIENT_FORMAT = "#{client_activity} #{client_session}"
+
+
+class WatcherError(Exception):
+    """An expected tmux or ActivityWatch failure."""
+
+
+def _run_tmux(*args: str) -> str:
+    try:
+        result = subprocess.run(
+            ["tmux", *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (FileNotFoundError, subprocess.CalledProcessError) as error:
+        detail = getattr(error, "stderr", None) or str(error)
+        raise WatcherError(f"tmux command failed: {detail.strip()}") from error
+    return result.stdout.strip()
+
+
+def _active_pane(session: str | None = None) -> dict[str, str]:
+    args = ["display-message", "-p"]
+    if session is not None:
+        args.extend(("-t", f"{session}:"))
+    else:
+        pane_id = os.environ.get("TMUX_PANE")
+        if pane_id:
+            args.extend(("-t", pane_id))
+    fields = _run_tmux(*args, _PANE_FORMAT).split("\t")
+    if len(fields) != 4:
+        raise WatcherError("tmux returned incomplete active-pane data")
+    session_name, window, pane_path, pane_command = fields
+    return {
+        "session": session_name,
+        "window": window,
+        "pane_path": pane_path,
+        "pane_command": pane_command,
+    }
+
+
+def _git_data(pane_path: str) -> tuple[str, str]:
+    root = subprocess.run(
+        ["git", "-C", pane_path, "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    if root.returncode != 0:
+        return "", ""
+    branch = subprocess.run(
+        ["git", "-C", pane_path, "rev-parse", "--abbrev-ref", "HEAD"],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    return os.path.basename(root.stdout.strip()), branch.stdout.strip()
+
+
+def _request_json(
+    url: str,
+    payload: Mapping[str, object] | None = None,
+    *,
+    missing_ok: bool = False,
+) -> object | None:
+    import json
+    from http.client import HTTPResponse
+    from urllib.error import HTTPError, URLError
+    from urllib.request import Request, urlopen
+
+    body = None if payload is None else json.dumps(payload).encode()
+    request = Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="GET" if payload is None else "POST",
+    )
+    try:
+        with cast(HTTPResponse, urlopen(request, timeout=5)) as response:
+            response_body = response.read()
+    except HTTPError as error:
+        if missing_ok and error.code == 404:
+            return None
+        raise WatcherError(f"ActivityWatch returned HTTP {error.code}") from error
+    except URLError as error:
+        raise WatcherError(f"ActivityWatch request failed: {error}") from error
+    except OSError as error:
+        raise WatcherError(f"ActivityWatch request failed: {error}") from error
+    if not response_body:
+        return None
+    return cast(object, json.loads(response_body))
+
+
+def _send_heartbeat(data: dict[str, str], pulsetime: int) -> None:
+    import socket
+    from datetime import UTC, datetime
+    from urllib.parse import quote
+
+    host = os.environ.get("AW_HOST", "127.0.0.1")
+    port = os.environ.get("AW_PORT", "5600")
+    bucket = f"aw-watcher-tmux_{socket.gethostname()}"
+    base_url = f"http://{host}:{port}/api/0/buckets/{quote(bucket, safe='')}"
+    bucket_info = _request_json(base_url, missing_ok=True)
+    if bucket_info is None:
+        _ = _request_json(
+            base_url,
+            {
+                "client": "aw-watcher-tmux",
+                "type": "app.terminal.activity",
+                "hostname": socket.gethostname(),
+            },
+        )
+
+    heartbeat: dict[str, object] = {
+        "timestamp": datetime.now(UTC)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z"),
+        "duration": 0,
+        "data": data,
+    }
+    _ = _request_json(f"{base_url}/heartbeat?pulsetime={pulsetime}", heartbeat)
+
+
+def _poll(idle_seconds: int, pulsetime: int) -> None:
+    client_output = _run_tmux("list-clients", "-F", _CLIENT_FORMAT)
+    newest: tuple[int, str] | None = None
+    for line in client_output.splitlines():
+        try:
+            activity_text, session = line.split(" ", 1)
+            activity = int(activity_text)
+        except ValueError:
+            continue
+        if newest is None or activity > newest[0]:
+            newest = (activity, session)
+    if newest is None:
+        _ = _run_tmux("list-sessions", "-F", "#{session_name}")
+        return
+    if time.time() - newest[0] > idle_seconds:
+        return
+
+    data = _active_pane(newest[1])
+    repo, branch = _git_data(data["pane_path"])
+    data["repo"] = repo
+    data["branch"] = branch
+    _send_heartbeat(data, pulsetime)
+
+
+def _once(pulsetime: int) -> None:
+    data = _active_pane()
+    repo, branch = _git_data(data["pane_path"])
+    data["repo"] = repo
+    data["branch"] = branch
+    _send_heartbeat(data, pulsetime)
+
+
+def _positive_float(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be a positive number") from error
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise argparse.ArgumentTypeError("must be a positive number")
+    return parsed
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Send ActivityWatch heartbeats for the active tmux pane."
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="send one heartbeat for the current client pane and exit",
+    )
+    parser.add_argument(
+        "--interval",
+        type=_positive_float,
+        default=os.environ.get("AW_POLL_SECONDS", "15"),
+        help="poll interval in seconds (default: 15; AW_POLL_SECONDS)",
+    )
+    args = vars(parser.parse_args(argv))
+    interval_seconds = cast(float, args["interval"])
+    once = cast(bool, args["once"])
+    try:
+        idle_seconds = int(os.environ.get("AW_IDLE_SECONDS", "180"))
+        if idle_seconds < 0:
+            raise ValueError
+    except ValueError:
+        parser.error("AW_IDLE_SECONDS must be a non-negative integer")
+
+    pulsetime = max(1, math.ceil(interval_seconds + 1))
+    if once:
+        try:
+            _once(pulsetime)
+        except WatcherError as error:
+            print(f"aw-watcher-tmux: {error}", file=sys.stderr)
+            return 1
+        return 0
+
+    while True:
+        started = time.monotonic()
+        try:
+            _poll(idle_seconds, pulsetime)
+        except WatcherError as error:
+            print(f"aw-watcher-tmux: {error}", file=sys.stderr)
+        time.sleep(max(0, interval_seconds - (time.monotonic() - started)))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

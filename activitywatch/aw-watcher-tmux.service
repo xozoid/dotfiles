@@ -1,0 +1,13 @@
+[Unit]
+Description=ActivityWatch tmux watcher
+After=aw-server.service
+Wants=aw-server.service
+
+[Service]
+EnvironmentFile=-%h/.config/activitywatch/aw-server.env
+ExecStart=%h/.dotfiles/bin/aw-watcher-tmux
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

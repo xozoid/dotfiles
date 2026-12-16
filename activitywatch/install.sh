@@ -17,8 +17,11 @@ UNIT_DIR="$HOME/.config/systemd/user"
 ENV_FILE="$HOME/.config/activitywatch/aw-server.env"
 mkdir -p "$UNIT_DIR" "$(dirname "$ENV_FILE")"
 ln -sf "$DOTFILES/activitywatch/aw-server.service" "$UNIT_DIR/aw-server.service"
+ln -sf "$DOTFILES/activitywatch/aw-watcher-tmux.service" "$UNIT_DIR/aw-watcher-tmux.service"
 printf 'AW_HOST=%s\nAW_PORT=%s\n' "${AW_HOST:-127.0.0.1}" "${AW_PORT:-5600}" > "$ENV_FILE"
 
 systemctl --user daemon-reload
 systemctl --user enable aw-server.service
 systemctl --user restart aw-server.service
+systemctl --user enable aw-watcher-tmux.service
+systemctl --user restart aw-watcher-tmux.service

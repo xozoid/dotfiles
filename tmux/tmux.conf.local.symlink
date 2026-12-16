@@ -355,6 +355,12 @@ if-shell '[ -x /home/braddavi/Code/playground/.venv/bin/tchat ]' {
   set-hook -g client-session-changed 'run-shell -b "/home/braddavi/Code/playground/.venv/bin/tchat sync"'
 }
 
+if-shell 'command -v aw-watcher-tmux >/dev/null 2>&1' {
+  set-hook -ga after-select-pane 'run-shell -b "aw-watcher-tmux --once"'
+  set-hook -ga after-select-window 'run-shell -b "aw-watcher-tmux --once"'
+  set-hook -ga client-session-changed 'run-shell -b "aw-watcher-tmux --once"'
+}
+
 # start with mouse mode enabled
 set -g mouse on
 

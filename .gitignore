@@ -2,3 +2,4 @@ git/gitconfig.local.symlink
 install.log
 # SEL-internal skills stay local; this repo is public.
 ai/agents.symlink/skills/sel-*/
+__pycache__
