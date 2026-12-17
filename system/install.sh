@@ -11,7 +11,7 @@ if ! locale -a | grep -qix 'en_US.utf8'; then
   sudo locale-gen en_US.UTF-8
 fi
 
-sudo apt install -y dnsutils
+sudo apt install -y dnsutils btop
 
 # Serial port access without sudo (takes effect at next login). On WSL this
 # covers USB devices attached with usbipd.
