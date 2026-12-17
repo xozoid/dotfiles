@@ -34,12 +34,12 @@ There's a few special files in the hierarchy.
 - **topic/install.sh**: Any file named `install.sh` is executed when you run
   `script/install`. To avoid being loaded automatically, its extension is `.sh`,
   not `.zsh`. Installers run in sorted order, are logged to `install.log`, and
-  are skipped if they succeeded within the last 24 hours (`script/install
-  --force` runs them all). Platform checks live in `script/env.sh`, which every
-  installer sources so it also works when run alone. It loads `~/.localrc` and
-  exports `IS_WSL` and `IS_SEL`. Work-network steps run only when
-  `~/.localrc` exports `SEL_AD_DOMAIN` and the related `SEL_*`
-  values.
+  are skipped if they succeeded within the last 24 hours
+  (`script/install --force` runs them all). Platform checks live in
+  `script/env.sh`, which every installer sources so it also works when run
+  alone. It loads `~/.localrc` and exports `IS_WSL` and `IS_SEL`. Work-network
+  steps run only when `~/.localrc` exports `SEL_AD_DOMAIN` and the related
+  `SEL_*` values.
 - **topic/.nowsl**: A topic containing a `.nowsl` file is skipped on WSL: its
   `install.sh` isn't run and its `*.symlink`/`*.config_symlink` files aren't
   linked. Use it for desktop or hardware topics that belong on the Windows side.
@@ -50,9 +50,49 @@ There's a few special files in the hierarchy.
 
 ## time tracking
 
-`today` reconstructs a workday from local signals and prints a timeline plus
-totals per kind (dev, meeting, review, unknown) and per issue key. It estimates
-time; it never posts worklogs.
+`today` reconstructs a workday from local signals. It estimates time; it never
+posts worklogs. The report has four parts:
+
+- **Timeline:** only time not tied to an issue key. Idle gaps, unknown activity,
+  and repositories or PRs without a key appear; attributed time does not.
+  Same-kind idle or email stretches inside a block merge into one line with
+  their times.
+- **Totals:** per kind (dev, meeting, review, email, idle, unknown) and per
+  issue key, each rounded up to the next 5 minutes after aggregation. Totals
+  over 60 minutes print as decimal hours.
+- **Unattributed (?):** the `?` total split by source, largest first, with spans
+  of 5 minutes or more.
+- **Total hours:** the working window, rounded up once.
+
+`--json` keeps the full timeline, every span, and totals in minutes.
+
+Working hours:
+
+- Each day is one window from first to last activity, extended to now for a live
+  report. Gaps inside it count as `idle`, so lunch shows as idle rather than
+  splitting the day.
+- A cluster of activity more than three hours from any other, with under 5
+  minutes of activity in total, is a stray and is dropped.
+
+Issue attribution, first match wins:
+
+1. The branch name.
+2. The branch's pull request title, then its body.
+3. A plugin branch mapping, then the Copilot prompt active on the branch.
+4. The branch it was created from, up to three levels, never `main`, `master`,
+   `develop`, or `trunk`. Stacked branches without a PR count toward the parent
+   PR's issue.
+5. Plugin label, repository, and kind mappings.
+
+Reviewed pull requests use the PR title, then its body, then its conversation
+comments, where bots such as Dependabot get their Jira link.
+
+Classification:
+
+- Review events for one pull request group across gaps up to four
+  `AW_IDLE_SECONDS` intervals (12 minutes by default). Review wins over
+  overlapping dev activity.
+- Outlook on the web mail tabs count as `email`.
 
 ```sh
 today                     # today so far
@@ -81,24 +121,32 @@ session events, and your PR activity through `gh api`. A source that fails
 prints a warning and the report continues.
 
 Source plugins: every executable in `TODAY_SOURCES_DIR` runs as
-`<plugin> <start-iso> <end-iso>` and prints JSONL, one object per line. Block
-lines are `{"start", "end", "kind", "label", "issue"}` (`issue` optional);
-mapping lines are `{"branch", "issue"}`.
+`<plugin> <start-iso> <end-iso>` and prints JSONL, one object per line.
+
+- **Block lines** add activity: `{"start", "end", "kind", "label", "issue"}`
+  (`issue` optional).
+- **Mapping lines** assign an issue key when nothing else found one. The key can
+  be any label, such as `Admin: Other`.
+  - `{"branch", "issue"}`
+  - `{"label", "issue"}`: regex searched in the block label, such as a meeting
+    title.
+  - `{"repo", "issue"}`: repository directory name.
+  - `{"kind", "issue"}`: for example `email`.
 
 Configuration, typically in `~/.localrc`:
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `AW_HOST`, `AW_PORT` | `127.0.0.1`, `5600` | ActivityWatch server; rerun the installer after changing |
-| `AW_IDLE_SECONDS` | `180` | input older than this counts as idle |
-| `AW_POLL_SECONDS` | `15` | tmux watcher poll interval |
-| `PROJECTS` | `~/Code` | where git repos are found |
-| `GH_HOST` | `github.com` | GitHub host for `gh api` |
-| `TODAY_REVIEW_HOSTS` | `$GH_HOST` | hosts whose `/pull/` URLs count as review |
-| `TODAY_ISSUE_PATTERN` | `[A-Z][A-Z0-9]+-[0-9]+` | issue key regex |
-| `TODAY_PROMPT_MINUTES` | `5` | how long a Copilot prompt keeps its branch active |
-| `TODAY_SOURCES_DIR` | `~/.config/today/sources.d` | source plugins |
-| `TODAY_PLUGIN_TIMEOUT` | `20` | seconds before a plugin is abandoned |
+| Variable               | Default                                                   | Purpose                                                                                   |
+| ---------------------- | --------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `AW_HOST`, `AW_PORT`   | `127.0.0.1`, `5600`                                       | ActivityWatch server; rerun the installer after changing                                  |
+| `AW_IDLE_SECONDS`      | `180`                                                     | input older than this counts as idle                                                      |
+| `AW_POLL_SECONDS`      | `15`                                                      | tmux watcher poll interval                                                                |
+| `PROJECTS`             | `~/Code`                                                  | where git repos are found                                                                 |
+| `GH_HOST`              | unset (inferred from Git remotes; otherwise `github.com`) | override the GitHub host for `gh api`; hosts without a `gh auth status` login are skipped |
+| `TODAY_REVIEW_HOSTS`   | discovered Git remote hosts, or `$GH_HOST`                | logged-in hosts whose `/pull/` URLs count as review                                       |
+| `TODAY_ISSUE_PATTERN`  | `[A-Z][A-Z0-9]+-[0-9]+`                                   | issue key regex                                                                           |
+| `TODAY_PROMPT_MINUTES` | `5`                                                       | how long a Copilot prompt keeps its branch active                                         |
+| `TODAY_SOURCES_DIR`    | `~/.config/today/sources.d`                               | source plugins                                                                            |
+| `TODAY_PLUGIN_TIMEOUT` | `20`                                                      | seconds before a plugin is abandoned                                                      |
 
 ## install
 

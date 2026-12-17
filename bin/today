@@ -8,7 +8,7 @@ import math
 import os
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
@@ -17,9 +17,20 @@ from urllib.parse import quote, urlencode, urlsplit
 _DEFAULT_ISSUE_PATTERN = r"[A-Z][A-Z0-9]+-[0-9]+"
 _REQUEST_TIMEOUT = 5
 _GH_TIMEOUT = 4
-_ROUNDING_SECONDS = 15 * 60
+_ROUNDING_SECONDS = 5 * 60
+_ROUNDING_MINUTES = _ROUNDING_SECONDS // 60
 _TINY_FRAGMENT_SECONDS = 60
+_REVIEW_MERGE_GAP_MULTIPLIER = 4
+_WORK_BREAK_SECONDS = 3 * 60 * 60
+_MIN_WORK_SESSION_SECONDS = 5 * 60
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_TRUNK_BRANCHES = {"main", "master", "develop", "trunk"}
+_EMAIL_HOSTS = {
+    "outlook.cloud.microsoft",
+    "outlook.office.com",
+    "outlook.office365.com",
+    "outlook.live.com",
+}
 _WEEKDAYS = {
     name.lower(): number
     for number, name in enumerate(
@@ -50,15 +61,21 @@ class GitRepo:
     path: Path
     name: str
     remote: str
+    host: str
     branch: str
     reflog: list[tuple[datetime, str, str]]
-
+    checkouts: list[tuple[datetime, str, str]] = field(default_factory=list)
+    parents: dict[str, str] = field(default_factory=dict)
 
 class TimelineChild(TypedDict):
     """A raw-minute issue, repository, or unknown sub-total for a dev span."""
 
     issue: NotRequired[str]
     repo: NotRequired[str]
+    label: NotRequired[str]
+    kind: NotRequired[str]
+    start: NotRequired[str]
+    end: NotRequired[str]
     minutes: float
 
 
@@ -349,10 +366,10 @@ def _run_git(path: Path, *args: str, timeout: int = _REQUEST_TIMEOUT) -> str | N
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def _remote_slug(remote: str, gh_host: str) -> str:
-    """Return owner/repo for a Git remote on the configured GitHub host."""
+def _remote_parts(remote: str) -> tuple[str, str]:
+    """Return host and owner/repo from a Git remote URL."""
     if not remote:
-        return ""
+        return "", ""
     if "://" in remote:
         parsed = urlsplit(remote)
         host = parsed.hostname or ""
@@ -360,12 +377,55 @@ def _remote_slug(remote: str, gh_host: str) -> str:
     else:
         match = re.match(r"(?:[^@]+@)?([^:]+):(.+)$", remote)
         if match is None:
-            return ""
+            return "", ""
         host, path = match.groups()
-    if host.lower() != gh_host.lower():
-        return ""
     slug = path.strip("/").removesuffix(".git")
-    return slug if len(slug.split("/")) == 2 else ""
+    return (host.lower(), slug) if len(slug.split("/")) == 2 else (host.lower(), "")
+
+
+def _remote_slug(remote: str, gh_host: str) -> str:
+    """Return owner/repo for a Git remote on the selected GitHub host."""
+    host, slug = _remote_parts(remote)
+    return slug if host == gh_host.lower() else ""
+
+
+def _gh_authenticated_hosts() -> set[str]:
+    """Return GitHub hosts listed as logged in by the gh CLI."""
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            ["gh", "auth", "status"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=_GH_TIMEOUT,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return set()
+    return {
+        match.group(1).lower()
+        for match in re.finditer(
+            r"Logged in to ([^\s]+) account", result.stdout + result.stderr
+        )
+    }
+
+
+def _gh_hosts(
+    repos: list[GitRepo], authenticated_hosts: set[str] | None = None
+) -> list[str]:
+    """Choose logged-in API hosts from the override or discovered remotes."""
+    override = os.environ.get("GH_HOST")
+    if override:
+        hosts = [override]
+    else:
+        hosts = sorted({repo.host for repo in repos if repo.host}) or ["github.com"]
+    logged_in = (
+        _gh_authenticated_hosts()
+        if authenticated_hosts is None
+        else authenticated_hosts
+    )
+    return [host for host in hosts if host.lower() in logged_in]
 
 
 def _project_paths(projects: Path) -> list[Path]:
@@ -397,7 +457,7 @@ def _project_paths(projects: Path) -> list[Path]:
 def _git_repos() -> list[GitRepo]:
     """Collect repositories, remote URLs, current branches, and reflogs."""
     projects = Path(os.environ.get("PROJECTS", str(Path.home() / "Code"))).expanduser()
-    gh_host = os.environ.get("GH_HOST", "github.com")
+    gh_override = os.environ.get("GH_HOST")
     repos: list[GitRepo] = []
     for path in _project_paths(projects):
         root_text = _run_git(path, "rev-parse", "--show-toplevel")
@@ -406,29 +466,96 @@ def _git_repos() -> list[GitRepo]:
         root = Path(root_text)
         branch = _run_git(root, "branch", "--show-current") or ""
         remote = _run_git(root, "remote", "get-url", "origin") or ""
+        remote_host, _ = _remote_parts(remote)
+        host = gh_override or remote_host or "github.com"
         raw_reflog = _run_git(
             root,
             "reflog",
             "--date=unix",
-            "--format=%ct%x09%gs",
+            "--format=%gd%x09%gs",
             "-n",
             "1000",
         )
         if raw_reflog is None:
             _warn("git reflog", f"could not read {root}")
             reflog: list[tuple[datetime, str, str]] = []
+            checkouts: list[tuple[datetime, str, str]] = []
         else:
             reflog = _reflog_from_text(raw_reflog, branch)
+            checkouts = _reflog_checkouts(raw_reflog)
         repos.append(
             GitRepo(
                 root,
                 root.name,
-                _remote_slug(remote, gh_host),
+                _remote_slug(remote, host),
+                host,
                 branch,
                 reflog,
+                checkouts,
             )
         )
     return repos
+
+
+def _reflog_checkouts(raw: str) -> list[tuple[datetime, str, str]]:
+    """Parse HEAD reflog checkouts as (time, from branch, to branch)."""
+    checkouts: list[tuple[datetime, str, str]] = []
+    for line in raw.splitlines():
+        selector, _, message = line.partition("\t")
+        timestamp = re.fullmatch(r".*@\{([0-9]+)\}", selector)
+        checkout = re.search(r"checkout: moving from (.+) to (.+)$", message)
+        if timestamp is not None and checkout is not None:
+            checkouts.append(
+                (
+                    datetime.fromtimestamp(int(timestamp.group(1)), UTC).astimezone(),
+                    checkout.group(1),
+                    checkout.group(2),
+                )
+            )
+    return checkouts
+
+
+def _branch_parent(repo: GitRepo, branch: str) -> str:
+    """Find the local branch another branch was created from, if recorded."""
+    if branch in repo.parents:
+        return repo.parents[branch]
+    parent = ""
+    raw = _run_git(
+        repo.path,
+        "reflog",
+        "show",
+        "--date=unix",
+        "--format=%gd%x09%gs",
+        f"refs/heads/{branch}",
+    )
+    lines = [] if raw is None else raw.splitlines()
+    if lines:
+        selector, _, message = lines[-1].partition("\t")
+        created = re.fullmatch(r"branch: Created from (.+)", message)
+        timestamp = re.fullmatch(r".*@\{([0-9]+)\}", selector)
+        if created is not None:
+            source = created.group(1).removeprefix("refs/heads/")
+            if source != "HEAD":
+                parent = source
+            elif timestamp is not None:
+                created_at = datetime.fromtimestamp(int(timestamp.group(1)), UTC)
+                parent = next(
+                    (
+                        source_branch
+                        for checkout_time, source_branch, target in repo.checkouts
+                        if target == branch
+                        and abs((checkout_time - created_at).total_seconds()) <= 2
+                    ),
+                    "",
+                )
+    if (
+        parent in _TRUNK_BRANCHES
+        or parent.startswith("refs/")
+        or re.fullmatch(r"[0-9a-f]{7,40}", parent)
+    ):
+        parent = ""
+    repo.parents[branch] = parent
+    return parent
 
 
 def _reflog_from_text(
@@ -440,6 +567,9 @@ def _reflog_from_text(
         timestamp_text, separator, message = line.partition("\t")
         if not separator:
             continue
+        selector = re.fullmatch(r".*@\{([0-9]+)\}", timestamp_text)
+        if selector is not None:
+            timestamp_text = selector.group(1)
         try:
             timestamp = datetime.fromtimestamp(
                 int(timestamp_text), UTC
@@ -479,7 +609,8 @@ def _repo_for_path(path_text: str, repos: list[GitRepo]) -> GitRepo | None:
                 return repo
         remote = _run_git(root, "remote", "get-url", "origin") or ""
         branch = _run_git(root, "branch", "--show-current") or ""
-        host = os.environ.get("GH_HOST", "github.com")
+        remote_host, _ = _remote_parts(remote)
+        host = os.environ.get("GH_HOST") or remote_host or "github.com"
         raw_reflog = _run_git(
             root,
             "reflog",
@@ -492,6 +623,7 @@ def _repo_for_path(path_text: str, repos: list[GitRepo]) -> GitRepo | None:
             root,
             root.name,
             _remote_slug(remote, host),
+            host,
             branch,
             [] if raw_reflog is None else _reflog_from_text(raw_reflog, branch),
         )
@@ -586,13 +718,13 @@ def _prompt_activities(prompts: list[CopilotPrompt], start: datetime, end: datet
     return activities
 
 
-def _gh_api(endpoint: str) -> object:
+def _gh_api(endpoint: str, host: str | None = None) -> object:
     """Call the authenticated GitHub API with a short timeout."""
     import json
     import subprocess
 
     environment = os.environ.copy()
-    environment["GH_HOST"] = os.environ.get("GH_HOST", "github.com")
+    environment["GH_HOST"] = os.environ.get("GH_HOST") or host or "github.com"
     try:
         result = subprocess.run(
             ["gh", "api", endpoint],
@@ -616,14 +748,16 @@ def _gh_api(endpoint: str) -> object:
 
 
 def _gh_review_activities(
-    start: datetime, end: datetime, login: str | None
+    start: datetime, end: datetime, login: str | None, host: str
 ) -> list[Activity]:
     """Turn recent authenticated-user PR review/comment events into short spans."""
     if login is None:
         _warn("GitHub review events", "could not determine authenticated user")
         return []
     try:
-        events = _gh_api(f"users/{quote(login, safe='')}/events?per_page=100")
+        events = _gh_api(
+            f"users/{quote(login, safe='')}/events?per_page=100", host=host
+        )
     except RuntimeError as error:
         _warn("GitHub review events", str(error))
         return []
@@ -673,9 +807,78 @@ def _gh_review_activities(
                 end_time,
                 "gh_review",
                 f"{action}: {repo_name}#{number}",
+                url=f"https://{host}/{repo_name}/pull/{number}" if number else "",
             )
         )
     return activities
+
+
+def _pull_request_metadata(
+    url: str, gh_hosts: list[str], cache: dict[str, tuple[str, str]]
+) -> tuple[str, str]:
+    """Fetch and cache a pull request's title and body from its web URL."""
+    parsed = urlsplit(url)
+    parts = [part for part in parsed.path.split("/") if part]
+    host = (parsed.hostname or "").lower()
+    if (
+        len(parts) < 4
+        or parts[2] != "pull"
+        or not parts[3].isdigit()
+        or host not in {item.lower() for item in gh_hosts}
+    ):
+        return "", ""
+    key = f"{host}/{parts[0]}/{parts[1]}#{parts[3]}"
+    if key in cache:
+        return cache[key]
+    endpoint = f"repos/{quote(parts[0])}/{quote(parts[1])}/pulls/{parts[3]}"
+    try:
+        pull = _json_object(_gh_api(endpoint, host=host))
+    except RuntimeError as error:
+        _warn("GitHub PR body", f"{key}: {error}")
+        pull = None
+    title = None if pull is None else pull.get("title")
+    body = None if pull is None else pull.get("body")
+    cache[key] = (
+        title if isinstance(title, str) else "",
+        body if isinstance(body, str) else "",
+    )
+    return cache[key]
+
+
+def _pull_request_comments(
+    url: str, gh_hosts: list[str], cache: dict[str, str]
+) -> str:
+    """Fetch and cache a pull request's conversation comments as one text."""
+    parsed = urlsplit(url)
+    parts = [part for part in parsed.path.split("/") if part]
+    host = (parsed.hostname or "").lower()
+    if (
+        len(parts) < 4
+        or parts[2] != "pull"
+        or not parts[3].isdigit()
+        or host not in {item.lower() for item in gh_hosts}
+    ):
+        return ""
+    key = f"{host}/{parts[0]}/{parts[1]}#{parts[3]}"
+    if key in cache:
+        return cache[key]
+    endpoint = (
+        f"repos/{quote(parts[0])}/{quote(parts[1])}/issues/{parts[3]}/comments"
+        "?per_page=100"
+    )
+    try:
+        comments = _json_array(_gh_api(endpoint, host=host)) or []
+    except RuntimeError as error:
+        _warn("GitHub PR comments", f"{key}: {error}")
+        comments = []
+    bodies = [
+        body
+        for raw_comment in comments
+        if (comment := _json_object(raw_comment)) is not None
+        and isinstance(body := comment.get("body"), str)
+    ]
+    cache[key] = "\n".join(bodies)
+    return cache[key]
 
 
 def _is_own_pull_request(
@@ -694,7 +897,7 @@ def _is_own_pull_request(
     owner, repo, _, number = parts[:4]
     endpoint = f"repos/{quote(owner)}/{quote(repo)}/pulls/{quote(number)}"
     try:
-        response = _gh_api(endpoint)
+        response = _gh_api(endpoint, host=parsed.hostname)
     except RuntimeError as error:
         _warn("GitHub PR ownership", str(error))
         ownership_cache[url] = None
@@ -729,10 +932,12 @@ def _first_issue(pattern: re.Pattern[str], text: str) -> str:
     return "" if match is None else match.group(0)
 
 
-def _branch_pr_body(repo: GitRepo, branch: str, cache: dict[str, str]) -> str:
-    """Fetch and cache the matching branch's pull request body, if available."""
+def _branch_pr_metadata(
+    repo: GitRepo, branch: str, cache: dict[str, tuple[str, str]]
+) -> tuple[str, str]:
+    """Fetch and cache the matching branch's pull request title and body."""
     if not repo.remote or not branch:
-        return ""
+        return "", ""
     key = f"{repo.remote}:{branch}"
     if key in cache:
         return cache[key]
@@ -748,22 +953,26 @@ def _branch_pr_body(repo: GitRepo, branch: str, cache: dict[str, str]) -> str:
         )
     )
     try:
-        pulls = _gh_api(endpoint)
+        pulls = _gh_api(endpoint, host=repo.host)
     except RuntimeError as error:
         _warn("GitHub PR body", f"{repo.remote} {branch}: {error}")
-        cache[key] = ""
-        return ""
-    body = ""
+        cache[key] = ("", "")
+        return "", ""
+    metadata = ("", "")
     pull_list = _json_array(pulls)
     if pull_list is not None:
         for raw_pull in pull_list:
             pull = _json_object(raw_pull)
+            title = None if pull is None else pull.get("title")
             pull_body = None if pull is None else pull.get("body")
-            if isinstance(pull_body, str):
-                body = pull_body
+            if isinstance(title, str) or isinstance(pull_body, str):
+                metadata = (
+                    title if isinstance(title, str) else "",
+                    pull_body if isinstance(pull_body, str) else "",
+                )
                 break
-    cache[key] = body
-    return body
+    cache[key] = metadata
+    return metadata
 
 
 def _plugin_sources(
@@ -790,6 +999,8 @@ def _plugin_sources(
 
     windows = _report_day_windows(start, end)
     activities: list[Activity] = []
+    # NOTE: Repo, kind, and label mappings share this dict under prefixed keys;
+    # Git ref names cannot contain ":", so they never collide with branches.
     branch_issues: dict[str, str] = {}
     plugin_warnings: dict[str, str] = {}
     try:
@@ -840,6 +1051,24 @@ def _plugin_sources(
                         branch_issues[branch] = issue
                     else:
                         warning = "ignored malformed branch mapping"
+                    continue
+                if "start" not in item and (
+                    "repo" in item or "kind" in item or "label" in item
+                ):
+                    field = next(
+                        key for key in ("repo", "kind", "label") if key in item
+                    )
+                    name = item.get(field)
+                    issue = item.get("issue")
+                    if field == "label" and isinstance(name, str):
+                        try:
+                            _ = re.compile(name)
+                        except re.error:
+                            name = None
+                    if isinstance(name, str) and isinstance(issue, str):
+                        branch_issues[f"{field}:{name}"] = issue
+                    else:
+                        warning = f"ignored malformed {field} mapping"
                     continue
                 block_start = _parse_timestamp(item.get("start"))
                 block_end = _parse_timestamp(item.get("end"))
@@ -898,6 +1127,7 @@ def _activity_kind(
     activity: Activity,
     own_login: str | None,
     ownership_cache: dict[str, bool | None],
+    gh_hosts: list[str] | None = None,
 ) -> str | None:
     """Classify a single signal before applying precedence across overlaps."""
     if activity.source.startswith("plugin:"):
@@ -908,12 +1138,23 @@ def _activity_kind(
         parsed = urlsplit(activity.url)
         host = (parsed.hostname or "").lower()
         path = parsed.path.lower()
-        review_hosts = {
-            value.strip().lower()
-            for value in os.environ.get(
-                "TODAY_REVIEW_HOSTS", os.environ.get("GH_HOST", "github.com")
-            ).replace(",", " ").split()
-        }
+        configured_hosts = os.environ.get("TODAY_REVIEW_HOSTS")
+        if configured_hosts is not None:
+            review_hosts = {
+                value.strip().lower()
+                for value in configured_hosts.replace(",", " ").split()
+            }
+        else:
+            review_hosts = {
+                value.lower()
+                for value in (
+                    gh_hosts
+                    if gh_hosts is not None
+                    else [os.environ.get("GH_HOST", "github.com")]
+                )
+            }
+        if gh_hosts is not None:
+            review_hosts.intersection_update(host.lower() for host in gh_hosts)
         if (
             "/pull/" in f"{path}/"
             and host in review_hosts
@@ -922,12 +1163,21 @@ def _activity_kind(
             return "review"
         if host in _LOCAL_HOSTS:
             return "dev"
+        if _is_email_url(activity.url):
+            return "email"
         return "unknown"
     if activity.source in {"tmux", "prompt"}:
         return "dev" if activity.repo else "unknown"
     if activity.source in {"history", "reflog"}:
         return "unknown" if activity.source == "history" else "dev"
     return None
+
+
+def _is_email_url(url: str) -> bool:
+    """Recognize webmail URLs such as Outlook on the web."""
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    return host in _EMAIL_HOSTS and parsed.path.lower().startswith("/mail")
 
 
 def _active_at(activities: list[Activity], instant: datetime) -> list[Activity]:
@@ -940,10 +1190,15 @@ def _format_time(value: datetime) -> str:
     return value.isoformat(timespec="seconds")
 
 
+def _format_timeline_range(start: datetime, end: datetime) -> str:
+    """Keep sub-minute timeline boundaries visible in text output."""
+    time_format = "%H:%M:%S" if start.second or end.second else "%H:%M"
+    return f"{start:{time_format}} - {end:{time_format}}"
+
+
 def _round_minutes(seconds: float) -> int:
-    """Round totals to 15 minutes, with a 15-minute floor when nonzero."""
-    rounded = int((seconds + _ROUNDING_SECONDS / 2) // _ROUNDING_SECONDS) * 15
-    return max(15, rounded) if seconds > 0 else 0
+    """Round aggregated totals up to the next rounding increment."""
+    return math.ceil(seconds / _ROUNDING_SECONDS) * _ROUNDING_MINUTES
 
 
 def _block_seconds(block: TimelineBlock) -> float:
@@ -952,6 +1207,20 @@ def _block_seconds(block: TimelineBlock) -> float:
         datetime.fromisoformat(block["end"])
         - datetime.fromisoformat(block["start"])
     ).total_seconds()
+
+
+def _union_seconds(intervals: list[tuple[datetime, datetime]]) -> float:
+    """Return duration covered by intervals, counting overlaps only once."""
+    total = 0.0
+    latest_end: datetime | None = None
+    for start, end in sorted(intervals):
+        if latest_end is None or start >= latest_end:
+            total += (end - start).total_seconds()
+            latest_end = end
+        elif end > latest_end:
+            total += (end - latest_end).total_seconds()
+            latest_end = end
+    return total
 
 
 def _minutes_value(seconds: float) -> float:
@@ -974,6 +1243,25 @@ def _repo_label(block: TimelineBlock) -> str:
         return repo
     label = block["label"]
     return label.split(" / ", 1)[0] if " / " in label else "?"
+
+
+def _review_pull_request(label: str) -> str | None:
+    """Extract a compact repository and pull-request label from a review row."""
+    reference = label
+    if reference.startswith("browser: "):
+        reference = f"https://{reference.removeprefix('browser: ')}"
+    else:
+        prefix, separator, suffix = reference.partition(": ")
+        if separator and prefix in {"PR review", "PR review comment", "PR comment"}:
+            reference = suffix
+    match = re.search(r"(?:^|/)([^/#]+)#([0-9]+)$", reference)
+    if match is not None:
+        return f"{match.group(1).casefold()}#{match.group(2)}"
+    parsed = urlsplit(reference)
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) >= 4 and parts[2] == "pull" and parts[3].isdigit():
+        return f"{parts[1].casefold()}#{parts[3]}"
+    return None
 
 
 def _dev_children(
@@ -1014,11 +1302,135 @@ def _dev_children(
     return children
 
 
+def _review_timeline(
+    blocks: list[TimelineBlock], idle_seconds: int
+) -> list[TimelineBlock]:
+    """Group review activity by PR, then combine overlapping review clusters."""
+    intervals_by_pr: dict[str, list[tuple[datetime, datetime]]] = {}
+    issue_by_pr: dict[str, str] = {}
+    unlabelled: list[tuple[datetime, datetime]] = []
+    for block in blocks:
+        if block["kind"] != "review":
+            continue
+        interval = (
+            datetime.fromisoformat(block["start"]),
+            datetime.fromisoformat(block["end"]),
+        )
+        pull_request = _review_pull_request(block["label"])
+        if pull_request is None:
+            unlabelled.append(interval)
+        else:
+            intervals_by_pr.setdefault(pull_request, []).append(interval)
+            if block["issue"] != "?":
+                issue_by_pr[pull_request] = block["issue"]
+
+    # NOTE: GitHub events are sparse; four idle windows cover observed review gaps.
+    review_gap = timedelta(seconds=idle_seconds * _REVIEW_MERGE_GAP_MULTIPLIER)
+    candidates: list[tuple[datetime, datetime, dict[str, float]]] = []
+    for pull_request, intervals in intervals_by_pr.items():
+        ordered = sorted(intervals)
+        cluster: list[tuple[datetime, datetime]] = []
+        cluster_end: datetime | None = None
+        for interval in ordered:
+            if cluster_end is not None and interval[0] - cluster_end > review_gap:
+                candidates.append(
+                    (
+                        cluster[0][0],
+                        max(end for _, end in cluster),
+                        {pull_request: _union_seconds(cluster)},
+                    )
+                )
+                cluster = []
+            cluster.append(interval)
+            cluster_end = max(cluster_end or interval[1], interval[1])
+        if cluster:
+            candidates.append(
+                (
+                    cluster[0][0],
+                    max(end for _, end in cluster),
+                    {pull_request: _union_seconds(cluster)},
+                )
+            )
+    candidates.extend((start, end, {}) for start, end in unlabelled)
+    candidates.sort(key=lambda item: (item[0], item[1]))
+
+    merged: list[tuple[datetime, datetime, dict[str, float]]] = []
+    for start, end, child_seconds in candidates:
+        if not merged or start > merged[-1][1]:
+            merged.append((start, end, dict(child_seconds)))
+            continue
+        prior_start, prior_end, prior_children = merged[-1]
+        for pull_request, seconds in child_seconds.items():
+            prior_children[pull_request] = prior_children.get(pull_request, 0) + seconds
+        merged[-1] = (prior_start, max(prior_end, end), prior_children)
+
+    result: list[TimelineBlock] = []
+    for start, end, child_seconds in merged:
+        children: list[TimelineChild] = [
+            {
+                "issue": issue_by_pr.get(pull_request, "?"),
+                "label": pull_request,
+                "minutes": _minutes_value(seconds),
+            }
+            for pull_request, seconds in sorted(
+                child_seconds.items(), key=lambda item: (-item[1], item[0])
+            )
+        ]
+        result.append(
+            {
+                "start": _format_time(start),
+                "end": _format_time(end),
+                "kind": "review",
+                "label": "review",
+                "issue": "?",
+                "children": children,
+            }
+        )
+    return result
+
+
 def _presentation_timeline(
     blocks: list[TimelineBlock], idle_seconds: int
 ) -> list[TimelineBlock]:
-    """Build dev spans with child summaries and retain non-dev timeline rows."""
-    nondev = [block for block in blocks if block["kind"] != "dev"]
+    """Build dev and review spans with child summaries."""
+    review_rows = _review_timeline(blocks, idle_seconds)
+    review_spans = [
+        (
+            datetime.fromisoformat(block["start"]),
+            datetime.fromisoformat(block["end"]),
+        )
+        for block in review_rows
+    ]
+    # NOTE: Cluster envelopes are presentation spans; raw totals stay interval-based.
+    filtered_blocks: list[TimelineBlock] = []
+    for block in blocks:
+        if block["kind"] == "review":
+            continue
+        pieces = [
+            (
+                datetime.fromisoformat(block["start"]),
+                datetime.fromisoformat(block["end"]),
+            )
+        ]
+        for review_start, review_end in review_spans:
+            remaining: list[tuple[datetime, datetime]] = []
+            for piece_start, piece_end in pieces:
+                if review_end <= piece_start or review_start >= piece_end:
+                    remaining.append((piece_start, piece_end))
+                    continue
+                if piece_start < review_start:
+                    remaining.append((piece_start, review_start))
+                if review_end < piece_end:
+                    remaining.append((review_end, piece_end))
+            pieces = remaining
+        for piece_start, piece_end in pieces:
+            piece = block.copy()
+            piece["start"] = _format_time(piece_start)
+            piece["end"] = _format_time(piece_end)
+            filtered_blocks.append(piece)
+
+    nondev = [block for block in filtered_blocks if block["kind"] != "dev"]
+    nondev.extend(review_rows)
 
     def nondev_context(block: TimelineBlock) -> frozenset[tuple[str, str, str]]:
         """Identify non-dev classifications overlapping one dev slice."""
@@ -1030,7 +1442,7 @@ def _presentation_timeline(
             if datetime.fromisoformat(item["start"]) < block_end
             and datetime.fromisoformat(item["end"]) > block_start
             and not (
-                item["kind"] in {"unknown", "review"}
+                item["kind"] == "unknown"
                 and _block_seconds(item) < _TINY_FRAGMENT_SECONDS
             )
         )
@@ -1038,7 +1450,7 @@ def _presentation_timeline(
     dev = sorted(
         (
             (index, block)
-            for index, block in enumerate(blocks)
+            for index, block in enumerate(filtered_blocks)
             if block["kind"] == "dev"
         ),
         key=lambda item: item[1]["start"],
@@ -1074,7 +1486,7 @@ def _presentation_timeline(
             tiny_interruptions = [
                 block
                 for block in between_rows
-                if block["kind"] in {"unknown", "review"}
+                if block["kind"] == "unknown"
                 and _block_seconds(block) < _TINY_FRAGMENT_SECONDS
             ]
             blockers = [
@@ -1112,7 +1524,7 @@ def _presentation_timeline(
     for interruption in nondev:
         if (
             id(interruption) in absorbed_nondev
-            or interruption["kind"] not in {"unknown", "review"}
+            or interruption["kind"] != "unknown"
             or _block_seconds(interruption) >= _TINY_FRAGMENT_SECONDS
         ):
             continue
@@ -1144,8 +1556,11 @@ def _presentation_timeline(
             children.insert(child_index, {"issue": "unknown", "minutes": minutes})
         absorbed_nondev.add(id(interruption))
 
-    for index, block in enumerate(blocks):
-        if block["kind"] == "dev" or id(block) in absorbed_nondev:
+    for index, block in enumerate(filtered_blocks):
+        if (
+            block["kind"] == "dev"
+            or id(block) in absorbed_nondev
+        ):
             continue
         previous = next(
             (
@@ -1175,10 +1590,198 @@ def _presentation_timeline(
                 )
             )
 
-    rows.sort(
-        key=lambda item: (datetime.fromisoformat(item[1]["start"]), item[0])
-    )
+    rows.extend((len(blocks) + index, block) for index, block in enumerate(review_rows))
+    rows.sort(key=lambda item: (datetime.fromisoformat(item[1]["start"]), item[0]))
     return [block for _, block in rows]
+
+
+def _merge_intervals(
+    intervals: list[tuple[datetime, datetime]],
+) -> list[tuple[datetime, datetime]]:
+    """Merge overlapping or touching intervals in chronological order."""
+    merged: list[tuple[datetime, datetime]] = []
+    for interval_start, interval_end in sorted(intervals):
+        if merged and interval_start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], interval_end))
+        else:
+            merged.append((interval_start, interval_end))
+    return merged
+
+
+def _work_windows(
+    occupied: list[tuple[datetime, datetime]], live_end: datetime | None
+) -> list[tuple[datetime, datetime]]:
+    """Detect working sessions: activity clusters split by long breaks or midnight."""
+    clusters: list[list[tuple[datetime, datetime]]] = []
+    for interval in occupied:
+        if (
+            clusters
+            and (interval[0] - clusters[-1][-1][1]).total_seconds()
+            <= _WORK_BREAK_SECONDS
+            and interval[0].date() == clusters[-1][-1][1].date()
+        ):
+            clusters[-1].append(interval)
+        else:
+            clusters.append([interval])
+    windows: list[tuple[datetime, datetime]] = []
+    for index, cluster in enumerate(clusters):
+        active_seconds = sum(
+            (interval_end - interval_start).total_seconds()
+            for interval_start, interval_end in cluster
+        )
+        if active_seconds < _MIN_WORK_SESSION_SECONDS:
+            continue
+        window_end = cluster[-1][1]
+        # NOTE: A live report treats the time since the last activity as part of
+        # the current session unless it already exceeds a working break.
+        if (
+            live_end is not None
+            and index == len(clusters) - 1
+            and live_end.date() == window_end.date()
+            and (live_end - window_end).total_seconds() <= _WORK_BREAK_SECONDS
+        ):
+            window_end = max(window_end, live_end)
+        windows.append((cluster[0][0], window_end))
+    # NOTE: Long gaps only isolate stray sessions; kept sessions on one day form
+    # a single first-to-last window, so lunch shows as idle rather than a split.
+    day_windows: list[tuple[datetime, datetime]] = []
+    for window_start, window_end in windows:
+        if day_windows and day_windows[-1][0].date() == window_start.date():
+            day_windows[-1] = (day_windows[-1][0], window_end)
+        else:
+            day_windows.append((window_start, window_end))
+    return day_windows
+
+
+def _idle_gaps(
+    occupied: list[tuple[datetime, datetime]],
+    windows: list[tuple[datetime, datetime]],
+) -> list[tuple[datetime, datetime]]:
+    """Return the parts of working windows with no observed activity."""
+    gaps: list[tuple[datetime, datetime]] = []
+    for window_start, window_end in windows:
+        cursor = window_start
+        for interval_start, interval_end in occupied:
+            if interval_end <= window_start or interval_start >= window_end:
+                continue
+            if interval_start > cursor:
+                gaps.append((cursor, interval_start))
+            cursor = max(cursor, interval_end)
+        if cursor < window_end:
+            gaps.append((cursor, window_end))
+    return gaps
+
+
+def _subtract_intervals(
+    intervals: list[tuple[datetime, datetime]],
+    covered: list[tuple[datetime, datetime]],
+) -> list[tuple[datetime, datetime]]:
+    """Remove covered spans from each interval."""
+    remaining: list[tuple[datetime, datetime]] = []
+    for interval_start, interval_end in intervals:
+        cursor = interval_start
+        for covered_start, covered_end in covered:
+            if covered_end <= cursor or covered_start >= interval_end:
+                continue
+            if covered_start > cursor:
+                remaining.append((cursor, covered_start))
+            cursor = max(cursor, covered_end)
+        if cursor < interval_end:
+            remaining.append((cursor, interval_end))
+    return remaining
+
+
+def _timed_child(
+    kind: str, label: str, start: datetime, end: datetime
+) -> TimelineChild:
+    """Describe an idle or unattributed stretch inside a presentation row."""
+    return {
+        "kind": kind,
+        "label": label,
+        "start": _format_time(start),
+        "end": _format_time(end),
+        "minutes": _minutes_value((end - start).total_seconds()),
+    }
+
+
+def _attach_covered_detail(
+    rows: list[TimelineBlock],
+    blocks: list[TimelineBlock],
+    idle_gaps: list[tuple[datetime, datetime]],
+) -> None:
+    """Show idle gaps and activity hidden under a row's span as its children."""
+    for row in rows:
+        if row["kind"] not in {"dev", "review"}:
+            continue
+        row_start = datetime.fromisoformat(row["start"])
+        row_end = datetime.fromisoformat(row["end"])
+        timed: list[TimelineChild] = []
+        if row["kind"] == "review":
+            dev_pieces: list[TimelineBlock] = []
+            for block in blocks:
+                if block["kind"] == "review":
+                    continue
+                piece_start = max(row_start, datetime.fromisoformat(block["start"]))
+                piece_end = min(row_end, datetime.fromisoformat(block["end"]))
+                if piece_start >= piece_end:
+                    continue
+                if block["kind"] == "dev":
+                    piece = block.copy()
+                    piece["start"] = _format_time(piece_start)
+                    piece["end"] = _format_time(piece_end)
+                    dev_pieces.append(piece)
+                elif not _is_known_issue(block["issue"]):
+                    timed.append(
+                        _timed_child(block["kind"], block["label"], piece_start, piece_end)
+                    )
+            row.setdefault("children", []).extend(_dev_children(dev_pieces, 0))
+        for gap_start, gap_end in idle_gaps:
+            piece_start = max(row_start, gap_start)
+            piece_end = min(row_end, gap_end)
+            if (piece_end - piece_start).total_seconds() >= _TINY_FRAGMENT_SECONDS:
+                timed.append(_timed_child("idle", "", piece_start, piece_end))
+        timed.sort(key=lambda child: child.get("start", ""))
+        merged_timed: list[TimelineChild] = []
+        for child in timed:
+            prior = merged_timed[-1] if merged_timed else None
+            if (
+                prior is not None
+                and prior.get("kind") == child.get("kind")
+                and prior.get("label") == child.get("label")
+                and prior.get("end") == child.get("start")
+            ):
+                prior["end"] = child.get("end", "")
+                prior["minutes"] = round(prior["minutes"] + child["minutes"], 4)
+            else:
+                merged_timed.append(child)
+        row.setdefault("children", []).extend(merged_timed)
+
+
+def _parent_branch_issue(
+    repo: GitRepo,
+    branch: str,
+    pattern: re.Pattern[str],
+    plugin_issues: dict[str, str],
+    gh_hosts: list[str],
+    gh_cache: dict[str, tuple[str, str]],
+    depth: int = 3,
+) -> str:
+    """Inherit an issue key from the branch a stacked branch was created from."""
+    seen = {branch}
+    parent = _branch_parent(repo, branch)
+    while parent and parent not in seen and depth > 0:
+        issue = _first_issue(pattern, parent)
+        if not issue and repo.host.lower() in {host.lower() for host in gh_hosts}:
+            title, body = _branch_pr_metadata(repo, parent, gh_cache)
+            issue = _first_issue(pattern, title) or _first_issue(pattern, body)
+        if not issue:
+            issue = plugin_issues.get(parent, "")
+        if issue:
+            return issue
+        seen.add(parent)
+        parent = _branch_parent(repo, parent)
+        depth -= 1
+    return ""
 
 
 def _make_report(
@@ -1189,11 +1792,17 @@ def _make_report(
     own_login: str | None,
     plugin_issues: dict[str, str],
     idle_seconds: int = 180,
-) -> tuple[list[TimelineBlock], dict[str, int], dict[str, int]]:
+    gh_hosts: list[str] | None = None,
+    live_end: datetime | None = None,
+) -> tuple[
+    list[TimelineBlock], dict[str, int], dict[str, int], int, list[dict[str, object]]
+]:
     """Sweep source intervals into presentation blocks and rounded totals."""
-    gh_cache: dict[str, str] = {}
+    gh_cache: dict[str, tuple[str, str]] = {}
     ownership_cache: dict[str, bool | None] = {}
-    issue_cache: dict[tuple[str, str, str], str] = {}
+    issue_cache: dict[tuple[str, str, str, str], str] = {}
+    pr_cache: dict[str, tuple[str, str]] = {}
+    comment_cache: dict[str, str] = {}
     boundaries_set = {
         point for activity in activities for point in (activity.start, activity.end)
     }
@@ -1208,6 +1817,8 @@ def _make_report(
             midnight += timedelta(days=1)
     boundaries = sorted(boundaries_set)
     blocks: list[TimelineBlock] = []
+    if gh_hosts is None:
+        gh_hosts = _gh_hosts(repos)
     for left, right in itertools.pairwise(boundaries):
         if left >= right:
             continue
@@ -1216,16 +1827,16 @@ def _make_report(
             continue
         kinds: dict[str, list[Activity]] = {}
         for activity in active:
-            kind = _activity_kind(activity, own_login, ownership_cache)
+            kind = _activity_kind(activity, own_login, ownership_cache, gh_hosts)
             if kind is not None:
                 kinds.setdefault(kind, []).append(activity)
 
         selected: list[tuple[str, Activity]] = []
         meetings = kinds.get("meeting", [])
-        if meetings:
-            selected.extend(("meeting", activity) for activity in meetings)
         reviews = kinds.get("review", [])
-        if reviews:
+        if meetings:
+            selected.append(("meeting", meetings[0]))
+        elif reviews:
             selected.extend(("review", activity) for activity in reviews)
         else:
             devs = kinds.get("dev", [])
@@ -1234,9 +1845,12 @@ def _make_report(
                 selected.extend(
                     ("dev", item) for item in (tmux_devs[:1] if tmux_devs else devs[:1])
                 )
-            elif not meetings:
+            else:
+                emails = kinds.get("email", [])
                 unknowns = kinds.get("unknown", [])
-                if unknowns:
+                if emails:
+                    selected.append(("email", emails[0]))
+                elif unknowns:
                     selected.append(("unknown", unknowns[0]))
 
         for kind, activity in selected:
@@ -1244,29 +1858,72 @@ def _make_report(
             if repo is None and activity.repo:
                 repo = next((item for item in repos if item.name == activity.repo), None)
             branch = activity.branch or ("" if repo is None else repo.branch)
-            issue_key = (activity.repo, branch, activity.path)
+            issue_key = (activity.repo, branch, activity.path, activity.url)
             if activity.issue:
                 issue = activity.issue
             elif issue_key in issue_cache:
                 issue = issue_cache[issue_key]
             else:
                 issue = _first_issue(pattern, branch)
+                if not issue and kind == "review" and activity.url:
+                    title, body = _pull_request_metadata(
+                        activity.url, gh_hosts, pr_cache
+                    )
+                    issue = _first_issue(pattern, title) or _first_issue(
+                        pattern, body
+                    )
+                    if not issue:
+                        issue = _first_issue(
+                            pattern,
+                            _pull_request_comments(
+                                activity.url, gh_hosts, comment_cache
+                            ),
+                        )
+                if (
+                    not issue
+                    and repo is not None
+                    and repo.host.lower() in {host.lower() for host in gh_hosts}
+                ):
+                    title, body = _branch_pr_metadata(repo, branch, gh_cache)
+                    issue = _first_issue(pattern, title)
+                    if not issue:
+                        issue = _first_issue(pattern, body)
                 if not issue and branch in plugin_issues:
                     issue = plugin_issues[branch]
-                if not issue and repo is not None:
-                    body = _branch_pr_body(repo, branch, gh_cache)
-                    issue = _first_issue(pattern, body)
                 if not issue:
                     cwd_matches = [
                         prompt
                         for prompt in prompts
                         if repo is not None
                         and prompt["repo_path"] == str(repo.path)
+                        and prompt["branch"] == branch
+                        and prompt["start"] <= left < prompt["end"]
                     ]
                     if cwd_matches:
                         issue = _first_issue(pattern, cwd_matches[0]["prompt"])
+                if not issue and repo is not None:
+                    issue = _parent_branch_issue(
+                        repo, branch, pattern, plugin_issues, gh_hosts, gh_cache
+                    )
                 issue_cache[issue_key] = issue
+            if not issue:
+                issue = next(
+                    (
+                        value
+                        for key, value in plugin_issues.items()
+                        if key.startswith("label:")
+                        and re.search(key.removeprefix("label:"), activity.label)
+                    ),
+                    "",
+                )
+            if not issue:
+                repo_name = activity.repo or ("" if repo is None else repo.name)
+                issue = plugin_issues.get(f"repo:{repo_name}", "") if repo_name else ""
+            if not issue:
+                issue = plugin_issues.get(f"kind:{kind}", "")
             label = activity.label
+            if kind == "email":
+                label = "Outlook"
             if activity.source == "reflog" and repo is not None:
                 label = f"{repo.name} / {branch}"
             block_start = _format_time(left)
@@ -1284,17 +1941,78 @@ def _make_report(
                 block["repo"] = activity.repo or ("" if repo is None else repo.name)
             blocks.append(block)
 
+    occupied = _merge_intervals(
+        [
+            (datetime.fromisoformat(block["start"]), datetime.fromisoformat(block["end"]))
+            for block in blocks
+        ]
+    )
+    windows = _work_windows(occupied, live_end)
+    blocks = [
+        block
+        for block in blocks
+        if any(
+            window_start <= datetime.fromisoformat(block["start"]) < window_end
+            for window_start, window_end in windows
+        )
+    ]
+    idle_gaps = _idle_gaps(occupied, windows)
+
     seconds_by_kind: dict[str, float] = {}
     seconds_by_issue: dict[str, float] = {}
+    review_intervals: list[tuple[datetime, datetime]] = []
+    review_intervals_by_issue: dict[str, list[tuple[datetime, datetime]]] = {}
     for block in blocks:
         block_start = datetime.fromisoformat(block["start"])
         block_end = datetime.fromisoformat(block["end"])
+        if block["kind"] == "review":
+            review_intervals.append((block_start, block_end))
+            review_intervals_by_issue.setdefault(block["issue"], []).append(
+                (block_start, block_end)
+            )
+            continue
         duration = (block_end - block_start).total_seconds()
         seconds_by_kind[block["kind"]] = seconds_by_kind.get(block["kind"], 0) + duration
         seconds_by_issue[block["issue"]] = (
             seconds_by_issue.get(block["issue"], 0) + duration
         )
+    review_seconds = _union_seconds(review_intervals)
+    if review_seconds:
+        seconds_by_kind["review"] = review_seconds
+        for issue, intervals in review_intervals_by_issue.items():
+            seconds_by_issue[issue] = seconds_by_issue.get(issue, 0) + _union_seconds(
+                intervals
+            )
+    idle_total = sum((gap_end - gap_start).total_seconds() for gap_start, gap_end in idle_gaps)
+    if idle_total:
+        seconds_by_kind["idle"] = idle_total
+        seconds_by_issue["?"] = seconds_by_issue.get("?", 0) + idle_total
     merged_blocks = _presentation_timeline(blocks, idle_seconds)
+    _attach_covered_detail(merged_blocks, blocks, idle_gaps)
+    shown_idle = _subtract_intervals(
+        idle_gaps,
+        _merge_intervals(
+            [
+                (
+                    datetime.fromisoformat(block["start"]),
+                    datetime.fromisoformat(block["end"]),
+                )
+                for block in merged_blocks
+            ]
+        ),
+    )
+    merged_blocks.extend(
+        {
+            "start": _format_time(gap_start),
+            "end": _format_time(gap_end),
+            "kind": "idle",
+            "label": "no activity",
+            "issue": "?",
+        }
+        for gap_start, gap_end in shown_idle
+        if (gap_end - gap_start).total_seconds() >= _TINY_FRAGMENT_SECONDS
+    )
+    merged_blocks.sort(key=lambda block: datetime.fromisoformat(block["start"]))
     return (
         merged_blocks,
         {key: _round_minutes(value) for key, value in sorted(seconds_by_kind.items())},
@@ -1302,7 +2020,61 @@ def _make_report(
             key: _round_minutes(value)
             for key, value in sorted(seconds_by_issue.items())
         },
+        _round_minutes(sum(seconds_by_kind.values())),
+        _unattributed_breakdown(blocks, idle_gaps),
     )
+
+
+def _unattributed_breakdown(
+    blocks: list[TimelineBlock], idle_gaps: list[tuple[datetime, datetime]]
+) -> list[dict[str, object]]:
+    """Split the "?" issue total into sources, each with its time spans."""
+    intervals: dict[str, list[tuple[datetime, datetime]]] = {}
+    if idle_gaps:
+        intervals["idle (no activity)"] = list(idle_gaps)
+    for block in blocks:
+        if block["issue"] != "?":
+            continue
+        if block["kind"] == "dev":
+            repo_label = _repo_label(block)
+            source = f"dev {repo_label if repo_label != '?' else '(no repo)'}"
+        elif block["kind"] == "review":
+            pull_request = _review_pull_request(block["label"])
+            source = f"review {pull_request or block['label']}"
+        else:
+            source = f"{block['kind']} {block['label']}"
+        intervals.setdefault(source, []).append(
+            (datetime.fromisoformat(block["start"]), datetime.fromisoformat(block["end"]))
+        )
+    breakdown: list[tuple[float, dict[str, object]]] = []
+    for source, source_intervals in intervals.items():
+        merged = _merge_intervals(source_intervals)
+        seconds = sum((end - start).total_seconds() for start, end in merged)
+        display: list[tuple[datetime, datetime]] = []
+        for start, end in merged:
+            # NOTE: Display spans bridge short gaps; idle gaps stay exact.
+            if (
+                display
+                and not source.startswith("idle")
+                and (start - display[-1][1]).total_seconds() <= _ROUNDING_SECONDS
+            ):
+                display[-1] = (display[-1][0], end)
+            else:
+                display.append((start, end))
+        breakdown.append(
+            (
+                seconds,
+                {
+                    "source": source,
+                    "minutes": _round_minutes(seconds),
+                    "spans": [
+                        [_format_time(start), _format_time(end)] for start, end in display
+                    ],
+                },
+            )
+        )
+    breakdown.sort(key=lambda item: -item[0])
+    return [item for _, item in breakdown]
 
 
 def _report_data(
@@ -1311,19 +2083,105 @@ def _report_data(
     blocks: list[TimelineBlock],
     by_kind: dict[str, int],
     by_issue: dict[str, int],
+    total_minutes: int,
+    unattributed: list[dict[str, object]],
 ) -> dict[str, object]:
     """Build the common JSON and text report representation."""
     return {
         "from": first_day.isoformat(),
         "to": last_day.isoformat(),
         "timeline": blocks,
+        "total_minutes": total_minutes,
         "totals_by_kind_minutes": by_kind,
         "totals_by_issue_minutes": by_issue,
+        "unattributed": unattributed,
     }
 
 
+def _is_known_issue(issue: object) -> bool:
+    """Return whether a timeline issue value names a real tracker issue."""
+    return isinstance(issue, str) and issue not in {"", "?", "unknown"}
+
+
+def _format_total(minutes: object) -> str:
+    """Show totals up to an hour as minutes, and longer totals as decimal hours."""
+    if not isinstance(minutes, int):
+        return str(minutes)
+    return f"{minutes}m" if minutes <= 60 else f"{minutes / 60:.2f}h"
+
+
+def _short_label(label: str, width: int = 70) -> str:
+    """Trim long labels such as mail URLs to one readable line."""
+    return label if len(label) <= width else f"{label[: width - 3]}..."
+
+
+def _child_line(child: dict[str, object]) -> str:
+    """Render one timeline child: a PR, issue, or repository."""
+    minutes = child.get("minutes")
+    if not isinstance(minutes, (int, float)):
+        return ""
+    duration = _format_minutes(float(minutes) * 60)
+    issue = child.get("issue")
+    label = child.get("label")
+    if isinstance(label, str):
+        suffix = f" {issue}" if _is_known_issue(issue) else ""
+        return f"{label}{suffix}: {duration}"
+    name = issue if isinstance(issue, str) else child.get("repo")
+    return f"{name}: {duration}" if isinstance(name, str) else ""
+
+
+def _timed_group_line(
+    kind: str, label: str, stretches: list[dict[str, object]]
+) -> str:
+    """Summarize same-kind stretches in one row as a total plus their times."""
+    minutes = sum(
+        float(value)
+        for stretch in stretches
+        if isinstance(value := stretch.get("minutes"), (int, float))
+    )
+    spans = ", ".join(
+        "-".join(
+            f"{datetime.fromisoformat(str(stretch.get(edge))):%H:%M}"
+            for edge in ("start", "end")
+        )
+        for stretch in stretches
+    )
+    name = f"{kind} {_short_label(label)}" if label else kind
+    return f"{name}: {_format_minutes(minutes * 60)} ({spans})"
+
+
+def _print_unattributed(value: object, multi_day: bool) -> None:
+    """List what makes up the "?" total, with spans of 5 minutes or more."""
+    sources = _json_array(value)
+    if not sources:
+        return
+    print(f"Unattributed (?) by source (rounded up to {_ROUNDING_MINUTES}m)")
+    time_format = "%m-%d %H:%M" if multi_day else "%H:%M"
+    for raw_source in sources:
+        source = _json_object(raw_source)
+        if source is None:
+            continue
+        spans: list[str] = []
+        short = 0
+        for raw_span in _json_array(source.get("spans")) or []:
+            span = _json_array(raw_span)
+            if span is None or len(span) != 2:
+                continue
+            start = datetime.fromisoformat(str(span[0]))
+            end = datetime.fromisoformat(str(span[1]))
+            if (end - start).total_seconds() < _ROUNDING_SECONDS:
+                short += 1
+                continue
+            spans.append(f"{start:{time_format}}-{end:%H:%M}")
+        if short:
+            spans.append(f"+{short} shorter")
+        detail = f" ({', '.join(spans)})" if spans else ""
+        name = _short_label(str(source.get("source")), 50)
+        print(f"  {name}: {_format_total(source.get('minutes'))}{detail}")
+
+
 def _print_text(data: dict[str, object]) -> None:
-    """Print the timeline and rounded totals in a compact human-readable form."""
+    """Print unattributed timeline blocks and rounded totals."""
     print(f"Today report: {data['from']} through {data['to']}")
     print("Timeline")
     blocks = data["timeline"]
@@ -1335,56 +2193,72 @@ def _print_text(data: dict[str, object]) -> None:
     if block_list:
         for raw_block in block_list:
             block = _json_object(raw_block)
-            if block is not None:
-                start = datetime.fromisoformat(str(block["start"]))
-                end = datetime.fromisoformat(str(block["end"]))
-                if multi_day and start.date().isoformat() != current_day:
-                    current_day = start.date().isoformat()
-                    print(current_day)
-                if block["kind"] == "dev":
-                    print(f"{start:%H:%M} - {end:%H:%M}  dev")
-                    children = _json_array(block.get("children"))
-                    if children is not None:
-                        for raw_child in children:
-                            child = _json_object(raw_child)
-                            if child is None:
-                                continue
-                            issue = child.get("issue")
-                            repo = child.get("repo")
-                            name = (
-                                "unknown"
-                                if issue == "unknown"
-                                else issue
-                                if isinstance(issue, str)
-                                else repo
-                            )
-                            minutes = child.get("minutes")
-                            if isinstance(name, str) and isinstance(
-                                minutes, (int, float)
-                            ):
-                                print(
-                                    f"    {name}: {_format_minutes(float(minutes) * 60)}"
-                                )
-                else:
-                    line = (
-                        f"{start:%H:%M} - {end:%H:%M}  {block['kind']:<7} "
-                        f"{block['label']}  [{block['issue']}]"
+            if block is None:
+                continue
+            start = datetime.fromisoformat(str(block["start"]))
+            end = datetime.fromisoformat(str(block["end"]))
+            kind = block["kind"]
+            children = [
+                child
+                for raw_child in _json_array(block.get("children")) or []
+                if (child := _json_object(raw_child)) is not None
+            ]
+            unattributed = [
+                child for child in children if not _is_known_issue(child.get("issue"))
+            ]
+            if kind in {"dev", "review"}:
+                if not unattributed:
+                    continue
+            elif _is_known_issue(block.get("issue")):
+                continue
+            if multi_day and start.date().isoformat() != current_day:
+                current_day = start.date().isoformat()
+                print(current_day)
+            if kind not in {"dev", "review"}:
+                span = _format_timeline_range(start, end)
+                label = _short_label(str(block["label"]))
+                print(f"{span}  {kind:<7} {label}  [{block['issue']}]")
+                continue
+            print(f"{_format_timeline_range(start, end)}  {kind}")
+            timed: dict[tuple[str, str], list[dict[str, object]]] = {}
+            for child in children:
+                child_kind = child.get("kind")
+                if isinstance(child_kind, str):
+                    timed.setdefault((child_kind, str(child.get("label", ""))), []).append(
+                        child
                     )
-                    print(line)
+                    continue
+                if child in unattributed:
+                    line = _child_line(child)
+                    if line:
+                        print(f"    {line}")
+            for (child_kind, label), stretches in timed.items():
+                print(f"    {_timed_group_line(child_kind, label, stretches)}")
     else:
         print("(no active intervals)")
+    print(f"Total worked: {_format_total(data['total_minutes'])}")
     for title, key in (
-        ("Totals by kind (minutes, rounded to 15)", "totals_by_kind_minutes"),
-        ("Totals by issue (minutes, rounded to 15)", "totals_by_issue_minutes"),
+        (
+            f"Totals by kind (rounded up to {_ROUNDING_MINUTES}m)",
+            "totals_by_kind_minutes",
+        ),
+        (
+            f"Totals by issue (rounded up to {_ROUNDING_MINUTES}m)",
+            "totals_by_issue_minutes",
+        ),
     ):
         print(title)
         totals = data[key]
         total_map = _json_object(totals)
         if total_map:
             for name, minutes in total_map.items():
-                print(f"  {name}: {minutes}")
+                print(f"  {name}: {_format_total(minutes)}")
         else:
             print("  (none)")
+    _print_unattributed(data.get("unattributed"), multi_day)
+    total_minutes = data["total_minutes"]
+    if isinstance(total_minutes, int):
+        print(f"Total hours: {total_minutes / 60:.2f}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1451,19 +2325,24 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
 
-    try:
-        user_data = _json_object(_gh_api("user"))
-    except RuntimeError as error:
-        _warn("GitHub", str(error))
-        user_data = None
-    own_login_value = None if user_data is None else user_data.get("login")
-    own_login = own_login_value if isinstance(own_login_value, str) else None
-    activities.extend(_gh_review_activities(start, end, own_login))
+    gh_hosts = _gh_hosts(repos)
+    own_login: str | None = None
+    for host in gh_hosts:
+        try:
+            user_data = _json_object(_gh_api("user", host=host))
+        except RuntimeError as error:
+            _warn(f"GitHub {host}", str(error))
+            continue
+        own_login_value = None if user_data is None else user_data.get("login")
+        login = own_login_value if isinstance(own_login_value, str) else None
+        if own_login is None:
+            own_login = login
+        activities.extend(_gh_review_activities(start, end, login, host))
     plugin_activities, plugin_issues = _plugin_sources(start, end)
     activities.extend(plugin_activities)
 
     pattern = _issue_pattern()
-    blocks, by_kind, by_issue = _make_report(
+    blocks, by_kind, by_issue, total_minutes, unattributed = _make_report(
         activities,
         prompts,
         repos,
@@ -1471,8 +2350,12 @@ def main(argv: list[str] | None = None) -> int:
         own_login,
         plugin_issues,
         idle_seconds,
+        gh_hosts,
+        end if end < requested_end else None,
     )
-    data = _report_data(first_day, last_day, blocks, by_kind, by_issue)
+    data = _report_data(
+        first_day, last_day, blocks, by_kind, by_issue, total_minutes, unattributed
+    )
     if json_output:
         print(json.dumps(data, indent=2))
     else:
