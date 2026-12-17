@@ -8,6 +8,125 @@ alias gsha='git rev-parse HEAD'
 alias gundo='git reset --soft HEAD^'
 alias gsnut='git status --short --untracked-files=no'
 
+# Delete every local branch except the current branch; use -n to preview.
+gbDo() {
+    local current branch dry_run=0 result=0
+
+    if [[ "$1" == "-n" && $# == 1 ]]; then
+        dry_run=1
+    elif [[ $# -gt 0 ]]; then
+        print -u2 -- "Usage: gbDo [-n]"
+        return 2
+    fi
+
+    current=$(git branch --show-current) || return
+    [[ -n "$current" ]] || {
+        print -u2 -- "Refusing to delete branches from a detached HEAD"
+        return 1
+    }
+
+    while IFS= read -r branch; do
+        [[ "$branch" == "$current" ]] && continue
+        if (( dry_run )); then
+            print -- "Would delete '$branch'"
+        elif ! git branch -D -- "$branch"; then
+            result=1
+        fi
+    done < <(git for-each-ref --format='%(refname:short)' refs/heads)
+
+    return $result
+}
+
+# Delete only branches already represented by the main branch, including squash merges.
+# Replaces oh-my-zsh's `gbd` alias, which must be removed before this definition parses.
+unalias gbd 2>/dev/null
+gbd() {
+    local dry_run=0 all=0 base base_ref upstream current branch merge_base temp_commit cherry_result result=0
+    local -a branches
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -n) dry_run=1; shift ;;
+            -a) all=1; shift ;;
+            --) shift; break ;;
+            -*) print -u2 -- "Usage: gbd [-n] [-a] [branch ...]"; return 2 ;;
+            *) break ;;
+        esac
+    done
+
+    base=$(git_main_branch) || return
+    base_ref="$base"
+    upstream=$(git rev-parse --abbrev-ref --symbolic-full-name "${base}@{upstream}" 2>/dev/null) &&
+        base_ref="$upstream"
+    if [[ "$base_ref" == "$base" ]] && git rev-parse --verify --quiet "refs/remotes/origin/$base^{commit}" >/dev/null; then
+        base_ref="origin/$base"
+    fi
+    current=$(git branch --show-current) || return
+    [[ -n "$current" ]] || {
+        print -u2 -- "Refusing to delete branches from a detached HEAD"
+        return 1
+    }
+
+    if (( all )); then
+        [[ $# == 0 ]] || {
+            print -u2 -- "Usage: gbd [-n] [-a] [branch ...]"
+            return 2
+        }
+        branches=("${(@f)$(git for-each-ref --format='%(refname:short)' refs/heads)}")
+    else
+        [[ $# -gt 0 ]] || {
+            print -u2 -- "Usage: gbd [-n] [-a] [branch ...]"
+            return 2
+        }
+        branches=("$@")
+    fi
+
+    for branch in $branches; do
+        if (( all )) && [[ "$branch" == "$current" || "$branch" == "$base" ]]; then
+            continue
+        fi
+        if [[ "$branch" == "$current" || "$branch" == "$base" ]]; then
+            print -u2 -- "Refusing to delete protected branch '$branch'"
+            result=1
+            continue
+        fi
+        if ! git show-ref --verify --quiet "refs/heads/$branch"; then
+            print -u2 -- "Refusing to delete '$branch': no such local branch"
+            result=1
+            continue
+        fi
+
+        if git merge-base --is-ancestor "$branch" "$base_ref"; then
+            cherry_result="-"
+        else
+            merge_base=$(git merge-base "$base_ref" "$branch") || {
+                print -u2 -- "Refusing to delete '$branch': cannot find a merge base with '$base_ref'"
+                result=1
+                continue
+            }
+            temp_commit=$(git commit-tree --no-gpg-sign "$branch^{tree}" -p "$merge_base" -m _ 2>/dev/null) || {
+                print -u2 -- "Refusing to delete '$branch': cannot compare its changes with '$base_ref'"
+                result=1
+                continue
+            }
+            cherry_result=$(git cherry "$base_ref" "$temp_commit" 2>/dev/null)
+        fi
+
+        if [[ "$cherry_result" == -* ]]; then
+            if (( dry_run )); then
+                print -- "Would delete '$branch' (changes are in '$base_ref')"
+            elif ! git branch -D -- "$branch"; then
+                result=1
+            fi
+        else
+            print -u2 -- "Refusing to delete '$branch': changes are not in '$base_ref'"
+            result=1
+        fi
+    done
+
+    return $result
+}
+
 # List git-tracked files longer than N lines (default 500), longest first
 gfl() {
     git ls-files -z | xargs -0 wc -l 2>/dev/null |
