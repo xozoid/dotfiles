@@ -1,0 +1,1484 @@
+#!/usr/bin/env python3
+
+from __future__ import annotations
+
+import argparse
+import itertools
+import math
+import os
+import re
+import sys
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path
+from typing import NotRequired, TypedDict, cast
+from urllib.parse import quote, urlencode, urlsplit
+
+_DEFAULT_ISSUE_PATTERN = r"[A-Z][A-Z0-9]+-[0-9]+"
+_REQUEST_TIMEOUT = 5
+_GH_TIMEOUT = 4
+_ROUNDING_SECONDS = 15 * 60
+_TINY_FRAGMENT_SECONDS = 60
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_WEEKDAYS = {
+    name.lower(): number
+    for number, name in enumerate(
+        ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+    )
+}
+
+
+@dataclass(frozen=True)
+class Activity:
+    """A time interval from one passive activity source."""
+
+    start: datetime
+    end: datetime
+    source: str
+    label: str
+    repo: str = ""
+    branch: str = ""
+    path: str = ""
+    url: str = ""
+    issue: str = ""
+
+
+@dataclass
+class GitRepo:
+    """Local repository metadata used for branch and PR attribution."""
+
+    path: Path
+    name: str
+    remote: str
+    branch: str
+    reflog: list[tuple[datetime, str, str]]
+
+
+class TimelineChild(TypedDict):
+    """A raw-minute issue, repository, or unknown sub-total for a dev span."""
+
+    issue: NotRequired[str]
+    repo: NotRequired[str]
+    minutes: float
+
+
+class TimelineBlock(TypedDict):
+    """One classified interval in the report timeline."""
+
+    start: str
+    end: str
+    kind: str
+    label: str
+    issue: str
+    repo: NotRequired[str]
+    children: NotRequired[list[TimelineChild]]
+
+
+class CopilotPrompt(TypedDict):
+    """Private prompt metadata retained only while calculating attribution."""
+
+    start: datetime
+    end: datetime
+    cwd: str
+    repo: str
+    repo_path: str
+    branch: str
+    prompt: str
+
+
+def _json_object(value: object) -> dict[str, object] | None:
+    """Narrow decoded JSON objects to string-keyed mappings."""
+    if isinstance(value, dict):
+        return cast(dict[str, object], value)
+    return None
+
+
+def _json_array(value: object) -> list[object] | None:
+    """Narrow decoded JSON arrays to object lists."""
+    if isinstance(value, list):
+        return cast(list[object], value)
+    return None
+
+
+def _warn(source: str, message: str) -> None:
+    """Print a source-specific warning without stopping report generation."""
+    print(f"today: {source}: {message}", file=sys.stderr)
+
+
+def _parse_timestamp(value: object) -> datetime | None:
+    """Parse an ISO timestamp or epoch value into local aware time."""
+    if isinstance(value, (int, float)):
+        try:
+            return datetime.fromtimestamp(float(value), UTC).astimezone()
+        except (OverflowError, OSError, ValueError):
+            return None
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone()
+
+
+def _day_value(value: str, today: date) -> date:
+    """Resolve an ISO date or weekday name, with weekdays in the current week."""
+    candidate = value.strip().lower()
+    if candidate in _WEEKDAYS:
+        monday = today - timedelta(days=today.weekday())
+        return monday + timedelta(days=_WEEKDAYS[candidate])
+    if candidate[:3] in {name[:3] for name in _WEEKDAYS}:
+        day_name = next(name for name in _WEEKDAYS if name.startswith(candidate[:3]))
+        monday = today - timedelta(days=today.weekday())
+        return monday + timedelta(days=_WEEKDAYS[day_name])
+    try:
+        return date.fromisoformat(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            "expected an ISO date or weekday name such as MON"
+        ) from error
+
+
+def _date_window(
+    one_day: str | None,
+    start_value: str | None,
+    end_value: str | None,
+    now: datetime,
+) -> tuple[datetime, datetime, date, date]:
+    """Return local inclusive dates and a half-open datetime window."""
+    today = now.date()
+    if one_day is not None:
+        day = _day_value(one_day, today)
+        first_day = last_day = day
+    elif start_value is not None and end_value is not None:
+        first_day = _day_value(start_value, today)
+        last_day = _day_value(end_value, today)
+        if first_day > last_day:
+            raise argparse.ArgumentTypeError("--from date must not be after --to date")
+    else:
+        first_day = last_day = today
+    zone = now.tzinfo
+    start = datetime.combine(first_day, time.min, tzinfo=zone)
+    end = datetime.combine(last_day + timedelta(days=1), time.min, tzinfo=zone)
+    return start, end, first_day, last_day
+
+
+def _json_request(url: str) -> object:
+    """Fetch and decode one local ActivityWatch JSON response."""
+    import json
+    from http.client import HTTPResponse
+    from urllib.error import HTTPError, URLError
+    from urllib.request import urlopen
+
+    try:
+        with cast(HTTPResponse, urlopen(url, timeout=_REQUEST_TIMEOUT)) as response:
+            return cast(object, json.loads(response.read()))
+    except HTTPError as error:
+        raise RuntimeError(f"HTTP {error.code}") from error
+    except (OSError, URLError, json.JSONDecodeError) as error:
+        raise RuntimeError(str(error)) from error
+
+
+def _aw_base_url() -> str:
+    """Build the ActivityWatch server URL from its environment settings."""
+    host = os.environ.get("AW_HOST", "127.0.0.1")
+    port = os.environ.get("AW_PORT", "5600")
+    return f"http://{host}:{port}/api/0"
+
+
+def _activitywatch(start: datetime, end: datetime, idle_seconds: int) -> list[Activity]:
+    """Read tmux and web ActivityWatch buckets for the requested interval."""
+    from urllib.parse import urlencode
+
+    base_url = _aw_base_url()
+    try:
+        buckets = _json_request(f"{base_url}/buckets/")
+    except RuntimeError as error:
+        _warn("ActivityWatch", f"could not list buckets: {error}")
+        return []
+    bucket_map = _json_object(buckets)
+    if bucket_map is None:
+        _warn("ActivityWatch", "bucket list had an unexpected format")
+        return []
+
+    query = urlencode(
+        {
+            "start": start.isoformat(timespec="seconds"),
+            "end": end.isoformat(timespec="seconds"),
+        }
+    )
+    activities: list[Activity] = []
+    for bucket_id in bucket_map:
+        if not bucket_id.startswith(
+            ("aw-watcher-tmux_", "aw-watcher-web-")
+        ):
+            continue
+        url = f"{base_url}/buckets/{quote(bucket_id, safe='')}/events?{query}"
+        try:
+            events = _json_request(url)
+        except RuntimeError as error:
+            _warn("ActivityWatch", f"{bucket_id}: {error}")
+            continue
+        event_list = _json_array(events)
+        if event_list is None:
+            _warn("ActivityWatch", f"{bucket_id}: events had an unexpected format")
+            continue
+        parsed: list[tuple[datetime, float, dict[str, object]]] = []
+        for raw_event in event_list:
+            event = _json_object(raw_event)
+            if event is None:
+                continue
+            timestamp = _parse_timestamp(event.get("timestamp"))
+            data = _json_object(event.get("data"))
+            if timestamp is None or data is None:
+                continue
+            try:
+                duration_value = event.get("duration", 0)
+                duration = (
+                    max(0.0, float(duration_value))
+                    if isinstance(duration_value, (int, float, str))
+                    else 0.0
+                )
+            except (TypeError, ValueError):
+                duration = 0.0
+            parsed.append((timestamp, duration, data))
+        parsed.sort(key=lambda item: item[0])
+
+        for index, (timestamp, duration, data) in enumerate(parsed):
+            next_timestamp = (
+                parsed[index + 1][0] if index + 1 < len(parsed) else end
+            )
+            # NOTE: Zero-duration heartbeats stay active only until the next
+            # heartbeat or the configured idle cutoff.
+            max_end = timestamp + timedelta(seconds=idle_seconds)
+            event_end = timestamp + timedelta(seconds=duration)
+            if duration <= 0 or event_end < next_timestamp:
+                event_end = min(max(next_timestamp, event_end), max_end)
+            else:
+                event_end = min(event_end, next_timestamp, max_end)
+            clipped_start = max(timestamp, start)
+            clipped_end = min(event_end, end)
+            if clipped_start >= clipped_end:
+                continue
+
+            if bucket_id.startswith("aw-watcher-tmux_"):
+                repo = str(data.get("repo", "")).strip()
+                branch = str(data.get("branch", "")).strip()
+                path = str(data.get("pane_path", "")).strip()
+                label = " / ".join(part for part in (repo, branch) if part)
+                if not label:
+                    label = "terminal activity"
+                activities.append(
+                    Activity(
+                        clipped_start,
+                        clipped_end,
+                        "tmux",
+                        label,
+                        repo=repo,
+                        branch=branch,
+                        path=path,
+                    )
+                )
+            else:
+                raw_url = str(data.get("url", "")).strip()
+                if not raw_url:
+                    continue
+                parsed_url = urlsplit(raw_url)
+                host = parsed_url.hostname or ""
+                path_label = parsed_url.path.rstrip("/")
+                label = host + path_label
+                activities.append(
+                    Activity(
+                        clipped_start,
+                        clipped_end,
+                        "web",
+                        f"browser: {label or host or 'tab'}",
+                        url=raw_url,
+                    )
+                )
+    return activities
+
+
+def _history(start: datetime, end: datetime) -> list[Activity]:
+    """Extract timestamp and duration only from zsh extended history."""
+    history_path = Path.home() / ".zsh_history"
+    try:
+        lines = history_path.open(encoding="utf-8", errors="replace")
+    except OSError as error:
+        _warn("zsh history", str(error))
+        return []
+    pattern = re.compile(r"^: ([0-9]+):([0-9]+);")
+    activities: list[Activity] = []
+    with lines:
+        for line in lines:
+            match = pattern.match(line)
+            if match is None:
+                continue
+            timestamp = datetime.fromtimestamp(
+                int(match.group(1)), UTC
+            ).astimezone()
+            duration = int(match.group(2))
+            if duration <= 0:
+                continue
+            activity_end = timestamp + timedelta(seconds=duration)
+            clipped_start = max(timestamp, start)
+            clipped_end = min(activity_end, end)
+            if clipped_start < clipped_end:
+                activities.append(
+                    Activity(clipped_start, clipped_end, "history", "shell activity")
+                )
+    return activities
+
+
+def _run_git(path: Path, *args: str, timeout: int = _REQUEST_TIMEOUT) -> str | None:
+    """Run a bounded read-only git command and return stdout on success."""
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(path), *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _remote_slug(remote: str, gh_host: str) -> str:
+    """Return owner/repo for a Git remote on the configured GitHub host."""
+    if not remote:
+        return ""
+    if "://" in remote:
+        parsed = urlsplit(remote)
+        host = parsed.hostname or ""
+        path = parsed.path
+    else:
+        match = re.match(r"(?:[^@]+@)?([^:]+):(.+)$", remote)
+        if match is None:
+            return ""
+        host, path = match.groups()
+    if host.lower() != gh_host.lower():
+        return ""
+    slug = path.strip("/").removesuffix(".git")
+    return slug if len(slug.split("/")) == 2 else ""
+
+
+def _project_paths(projects: Path) -> list[Path]:
+    """Find git repositories directly under PROJECTS and one directory below."""
+    if not projects.is_dir():
+        _warn("git reflog", f"projects directory does not exist: {projects}")
+        return []
+    candidates: list[Path] = []
+    try:
+        first_level = sorted(path for path in projects.iterdir() if path.is_dir())
+    except OSError as error:
+        _warn("git reflog", str(error))
+        return []
+    for path in first_level:
+        if (path / ".git").exists():
+            candidates.append(path)
+            continue
+        try:
+            candidates.extend(
+                child
+                for child in path.iterdir()
+                if child.is_dir() and (child / ".git").exists()
+            )
+        except OSError:
+            continue
+    return candidates
+
+
+def _git_repos() -> list[GitRepo]:
+    """Collect repositories, remote URLs, current branches, and reflogs."""
+    projects = Path(os.environ.get("PROJECTS", str(Path.home() / "Code"))).expanduser()
+    gh_host = os.environ.get("GH_HOST", "github.com")
+    repos: list[GitRepo] = []
+    for path in _project_paths(projects):
+        root_text = _run_git(path, "rev-parse", "--show-toplevel")
+        if root_text is None:
+            continue
+        root = Path(root_text)
+        branch = _run_git(root, "branch", "--show-current") or ""
+        remote = _run_git(root, "remote", "get-url", "origin") or ""
+        raw_reflog = _run_git(
+            root,
+            "reflog",
+            "--date=unix",
+            "--format=%ct%x09%gs",
+            "-n",
+            "1000",
+        )
+        if raw_reflog is None:
+            _warn("git reflog", f"could not read {root}")
+            reflog: list[tuple[datetime, str, str]] = []
+        else:
+            reflog = _reflog_from_text(raw_reflog, branch)
+        repos.append(
+            GitRepo(
+                root,
+                root.name,
+                _remote_slug(remote, gh_host),
+                branch,
+                reflog,
+            )
+        )
+    return repos
+
+
+def _reflog_from_text(
+    raw: str, current_branch: str
+) -> list[tuple[datetime, str, str]]:
+    """Parse only checkout/commit dates and branch names from reflog output."""
+    entries: list[tuple[datetime, str, str]] = []
+    for line in raw.splitlines():
+        timestamp_text, separator, message = line.partition("\t")
+        if not separator:
+            continue
+        try:
+            timestamp = datetime.fromtimestamp(
+                int(timestamp_text), UTC
+            ).astimezone()
+        except (OverflowError, OSError, ValueError):
+            continue
+        branch = current_branch
+        action = "commit"
+        checkout = re.search(r"checkout: moving from .+ to (.+)$", message)
+        if checkout is not None:
+            branch = checkout.group(1)
+            action = "checkout"
+        elif message.startswith(("commit:", "commit (")):
+            action = "commit"
+        else:
+            continue
+        entries.append((timestamp, branch, action))
+    return entries
+
+
+def _repo_for_path(path_text: str, repos: list[GitRepo]) -> GitRepo | None:
+    """Match a path to a discovered repository, checking git when necessary."""
+    if not path_text:
+        return None
+    path = Path(path_text).expanduser()
+    for repo in repos:
+        try:
+            if path == repo.path or repo.path in path.parents:
+                return repo
+        except OSError:
+            continue
+    root_text = _run_git(path, "rev-parse", "--show-toplevel")
+    if root_text is not None:
+        root = Path(root_text)
+        for repo in repos:
+            if root == repo.path:
+                return repo
+        remote = _run_git(root, "remote", "get-url", "origin") or ""
+        branch = _run_git(root, "branch", "--show-current") or ""
+        host = os.environ.get("GH_HOST", "github.com")
+        raw_reflog = _run_git(
+            root,
+            "reflog",
+            "--date=unix",
+            "--format=%ct%x09%gs",
+            "-n",
+            "1000",
+        )
+        repo = GitRepo(
+            root,
+            root.name,
+            _remote_slug(remote, host),
+            branch,
+            [] if raw_reflog is None else _reflog_from_text(raw_reflog, branch),
+        )
+        repos.append(repo)
+        return repo
+    return None
+
+
+def _copilot_prompts(
+    start: datetime, end: datetime, repos: list[GitRepo], prompt_minutes: int
+) -> list[CopilotPrompt]:
+    """Read prompt timestamps, cwd, and issue-key candidates from CLI event logs."""
+    import json
+
+    root = Path.home() / ".copilot" / "session-state"
+    if not root.is_dir():
+        _warn("Copilot events", f"directory does not exist: {root}")
+        return []
+    prompts: list[CopilotPrompt] = []
+    try:
+        files = root.glob("*/events.jsonl")
+        for path in files:
+            try:
+                lines = path.open(encoding="utf-8", errors="replace")
+            except OSError as error:
+                _warn("Copilot events", f"{path}: {error}")
+                continue
+            with lines:
+                for line in lines:
+                    try:
+                        event = _json_object(cast(object, json.loads(line)))
+                    except json.JSONDecodeError:
+                        continue
+                    if event is None or event.get("type") != "hook.start":
+                        continue
+                    data = _json_object(event.get("data"))
+                    if data is None or data.get("hookType") != (
+                        "userPromptSubmitted"
+                    ):
+                        continue
+                    prompt_data = _json_object(data.get("input"))
+                    if prompt_data is None:
+                        continue
+                    timestamp = _parse_timestamp(prompt_data.get("timestamp"))
+                    if timestamp is None:
+                        timestamp = _parse_timestamp(event.get("timestamp"))
+                    cwd = str(prompt_data.get("cwd", "")).strip()
+                    if timestamp is None or not cwd:
+                        continue
+                    prompt_end = timestamp + timedelta(minutes=prompt_minutes)
+                    if prompt_end <= start or timestamp >= end:
+                        continue
+                    repo = _repo_for_path(cwd, repos)
+                    prompts.append(
+                        {
+                            "start": timestamp,
+                            "end": prompt_end,
+                            "cwd": cwd,
+                            "repo": "" if repo is None else repo.name,
+                            "repo_path": "" if repo is None else str(repo.path),
+                            "branch": "" if repo is None else repo.branch,
+                            "prompt": str(prompt_data.get("prompt", "")),
+                        }
+                    )
+    except OSError as error:
+        _warn("Copilot events", str(error))
+    prompts.sort(key=lambda item: item["start"])
+    return prompts
+
+
+def _prompt_activities(prompts: list[CopilotPrompt], start: datetime, end: datetime) -> list[Activity]:
+    """Convert private Copilot prompt metadata into short-lived activity spans."""
+    activities: list[Activity] = []
+    for prompt in prompts:
+        clipped_start = max(start, prompt["start"])
+        clipped_end = min(end, prompt["end"])
+        if clipped_start < clipped_end:
+            label = " / ".join(
+                part for part in (prompt["repo"], prompt["branch"]) if part
+            )
+            activities.append(
+                Activity(
+                    clipped_start,
+                    clipped_end,
+                    "prompt",
+                    label or "Copilot activity",
+                    repo=prompt["repo"],
+                    branch=prompt["branch"],
+                    path=prompt["cwd"],
+                )
+            )
+    return activities
+
+
+def _gh_api(endpoint: str) -> object:
+    """Call the authenticated GitHub API with a short timeout."""
+    import json
+    import subprocess
+
+    environment = os.environ.copy()
+    environment["GH_HOST"] = os.environ.get("GH_HOST", "github.com")
+    try:
+        result = subprocess.run(
+            ["gh", "api", endpoint],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=_GH_TIMEOUT,
+            env=environment,
+        )
+    except FileNotFoundError as error:
+        raise RuntimeError("gh is not installed") from error
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError("request timed out") from error
+    if result.returncode != 0:
+        detail = result.stderr.strip().splitlines()
+        raise RuntimeError(detail[-1] if detail else "gh api failed")
+    try:
+        return cast(object, json.loads(result.stdout))
+    except json.JSONDecodeError as error:
+        raise RuntimeError("gh returned invalid JSON") from error
+
+
+def _gh_review_activities(
+    start: datetime, end: datetime, login: str | None
+) -> list[Activity]:
+    """Turn recent authenticated-user PR review/comment events into short spans."""
+    if login is None:
+        _warn("GitHub review events", "could not determine authenticated user")
+        return []
+    try:
+        events = _gh_api(f"users/{quote(login, safe='')}/events?per_page=100")
+    except RuntimeError as error:
+        _warn("GitHub review events", str(error))
+        return []
+    event_list = _json_array(events)
+    if event_list is None:
+        _warn("GitHub review events", "event list had an unexpected format")
+        return []
+    activities: list[Activity] = []
+    for raw_event in event_list:
+        event = _json_object(raw_event)
+        if event is None:
+            continue
+        timestamp = _parse_timestamp(event.get("created_at"))
+        if timestamp is None or not start <= timestamp < end:
+            continue
+        event_type = event.get("type")
+        payload = _json_object(event.get("payload"))
+        repo = _json_object(event.get("repo"))
+        if payload is None or repo is None:
+            continue
+        if event_type == "PullRequestReviewEvent":
+            action = "PR review"
+        elif event_type == "PullRequestReviewCommentEvent":
+            action = "PR review comment"
+        elif event_type == "IssueCommentEvent":
+            issue = payload.get("issue")
+            issue_data = _json_object(issue)
+            if issue_data is None or _json_object(issue_data.get("pull_request")) is None:
+                continue
+            action = "PR comment"
+        else:
+            continue
+        number = ""
+        pull_request = payload.get("pull_request")
+        pull_request_data = _json_object(pull_request)
+        if pull_request_data is not None:
+            number = str(pull_request_data.get("number", ""))
+        if not number:
+            issue_data = _json_object(payload.get("issue"))
+            if issue_data is not None:
+                number = str(issue_data.get("number", ""))
+        repo_name = str(repo.get("name", "PR"))
+        end_time = min(timestamp + timedelta(minutes=1), end)
+        activities.append(
+            Activity(
+                timestamp,
+                end_time,
+                "gh_review",
+                f"{action}: {repo_name}#{number}",
+            )
+        )
+    return activities
+
+
+def _is_own_pull_request(
+    url: str, own_login: str | None, ownership_cache: dict[str, bool | None]
+) -> bool | None:
+    """Check PR author identity; return None if the API cannot confirm it."""
+    if url in ownership_cache:
+        return ownership_cache[url]
+    if own_login is None:
+        ownership_cache[url] = None
+        return None
+    parsed = urlsplit(url)
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) < 4 or parts[2] != "pull":
+        return None
+    owner, repo, _, number = parts[:4]
+    endpoint = f"repos/{quote(owner)}/{quote(repo)}/pulls/{quote(number)}"
+    try:
+        response = _gh_api(endpoint)
+    except RuntimeError as error:
+        _warn("GitHub PR ownership", str(error))
+        ownership_cache[url] = None
+        return None
+    response_data = _json_object(response)
+    if response_data is None:
+        ownership_cache[url] = None
+        return None
+    user_data = _json_object(response_data.get("user"))
+    author_login = None if user_data is None else user_data.get("login")
+    if not isinstance(author_login, str):
+        ownership_cache[url] = None
+        return None
+    is_own = author_login.lower() == own_login.lower()
+    ownership_cache[url] = is_own
+    return is_own
+
+
+def _issue_pattern() -> re.Pattern[str]:
+    """Compile the configured issue-key expression."""
+    value = os.environ.get("TODAY_ISSUE_PATTERN", _DEFAULT_ISSUE_PATTERN)
+    try:
+        return re.compile(value)
+    except re.error as error:
+        _warn("issue pattern", f"invalid TODAY_ISSUE_PATTERN: {error}; using default")
+        return re.compile(_DEFAULT_ISSUE_PATTERN)
+
+
+def _first_issue(pattern: re.Pattern[str], text: str) -> str:
+    """Return the first configured issue-key match in private source text."""
+    match = pattern.search(text)
+    return "" if match is None else match.group(0)
+
+
+def _branch_pr_body(repo: GitRepo, branch: str, cache: dict[str, str]) -> str:
+    """Fetch and cache the matching branch's pull request body, if available."""
+    if not repo.remote or not branch:
+        return ""
+    key = f"{repo.remote}:{branch}"
+    if key in cache:
+        return cache[key]
+    owner = repo.remote.split("/", 1)[0]
+    endpoint = (
+        f"repos/{repo.remote}/pulls?"
+        + urlencode(
+            {
+                "state": "all",
+                "head": f"{owner}:{branch}",
+                "per_page": 100,
+            }
+        )
+    )
+    try:
+        pulls = _gh_api(endpoint)
+    except RuntimeError as error:
+        _warn("GitHub PR body", f"{repo.remote} {branch}: {error}")
+        cache[key] = ""
+        return ""
+    body = ""
+    pull_list = _json_array(pulls)
+    if pull_list is not None:
+        for raw_pull in pull_list:
+            pull = _json_object(raw_pull)
+            pull_body = None if pull is None else pull.get("body")
+            if isinstance(pull_body, str):
+                body = pull_body
+                break
+    cache[key] = body
+    return body
+
+
+def _plugin_sources(
+    start: datetime, end: datetime
+) -> tuple[list[Activity], dict[str, str]]:
+    """Run executable sources once per report day and parse their JSONL output."""
+    import json
+    import subprocess
+
+    directory = Path(
+        os.environ.get(
+            "TODAY_SOURCES_DIR", str(Path.home() / ".config" / "today" / "sources.d")
+        )
+    ).expanduser()
+    if not directory.is_dir():
+        return [], {}
+    try:
+        timeout = float(os.environ.get("TODAY_PLUGIN_TIMEOUT", "20"))
+        if timeout <= 0 or not math.isfinite(timeout):
+            raise ValueError
+    except ValueError:
+        _warn("plugins", "TODAY_PLUGIN_TIMEOUT must be positive; using 20 seconds")
+        timeout = 20
+
+    windows = _report_day_windows(start, end)
+    activities: list[Activity] = []
+    branch_issues: dict[str, str] = {}
+    plugin_warnings: dict[str, str] = {}
+    try:
+        plugins = sorted(directory.iterdir())
+    except OSError:
+        _warn("plugins", "could not read source directory")
+        return activities, branch_issues
+    for plugin in plugins:
+        if not plugin.is_file() or not os.access(plugin, os.X_OK):
+            continue
+        for window_start, window_end in windows:
+            warning = ""
+            try:
+                result = subprocess.run(
+                    [str(plugin), window_start.isoformat(), window_end.isoformat()],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=timeout,
+                )
+            except subprocess.TimeoutExpired:
+                _ = plugin_warnings.setdefault(
+                    plugin.name, f"timed out after {timeout:g} seconds"
+                )
+                continue
+            except OSError:
+                _ = plugin_warnings.setdefault(plugin.name, "could not run")
+                continue
+            if result.returncode != 0:
+                _ = plugin_warnings.setdefault(
+                    plugin.name, f"exited with status {result.returncode}"
+                )
+                continue
+            for line in result.stdout.splitlines():
+                try:
+                    item = _json_object(cast(object, json.loads(line)))
+                except json.JSONDecodeError:
+                    warning = "ignored malformed JSONL"
+                    continue
+                if item is None:
+                    warning = "ignored malformed JSONL"
+                    continue
+                if "branch" in item:
+                    branch = item.get("branch")
+                    issue = item.get("issue")
+                    if isinstance(branch, str) and isinstance(issue, str):
+                        branch_issues[branch] = issue
+                    else:
+                        warning = "ignored malformed branch mapping"
+                    continue
+                block_start = _parse_timestamp(item.get("start"))
+                block_end = _parse_timestamp(item.get("end"))
+                kind = item.get("kind")
+                label = item.get("label")
+                issue_value = item.get("issue", "")
+                if (
+                    block_start is None
+                    or block_end is None
+                    or block_start >= block_end
+                    or kind not in {"meeting", "dev", "review", "unknown"}
+                    or not isinstance(label, str)
+                    or not isinstance(issue_value, str)
+                ):
+                    warning = "ignored malformed block"
+                    continue
+                clipped_start = max(window_start, block_start)
+                clipped_end = min(window_end, block_end)
+                if clipped_start < clipped_end:
+                    activities.append(
+                        Activity(
+                            clipped_start,
+                            clipped_end,
+                            f"plugin:{kind}",
+                            label,
+                            issue=issue_value,
+                        )
+                    )
+            if warning:
+                _ = plugin_warnings.setdefault(plugin.name, warning)
+    for plugin_name, warning in sorted(plugin_warnings.items()):
+        _warn(f"plugin {plugin_name}", warning)
+    return activities, branch_issues
+
+
+def _report_day_windows(
+    start: datetime, end: datetime
+) -> list[tuple[datetime, datetime]]:
+    """Split a report interval into nonempty local calendar-day windows."""
+    windows: list[tuple[datetime, datetime]] = []
+    cursor = start
+    while cursor < end:
+        next_day = datetime.combine(
+            cursor.date() + timedelta(days=1),
+            time.min,
+            tzinfo=cursor.tzinfo,
+        )
+        window_end = min(next_day, end)
+        if cursor < window_end:
+            windows.append((cursor, window_end))
+        cursor = window_end
+    return windows
+
+
+def _activity_kind(
+    activity: Activity,
+    own_login: str | None,
+    ownership_cache: dict[str, bool | None],
+) -> str | None:
+    """Classify a single signal before applying precedence across overlaps."""
+    if activity.source.startswith("plugin:"):
+        return activity.source.split(":", 1)[1]
+    if activity.source == "gh_review":
+        return "review"
+    if activity.source == "web":
+        parsed = urlsplit(activity.url)
+        host = (parsed.hostname or "").lower()
+        path = parsed.path.lower()
+        review_hosts = {
+            value.strip().lower()
+            for value in os.environ.get(
+                "TODAY_REVIEW_HOSTS", os.environ.get("GH_HOST", "github.com")
+            ).replace(",", " ").split()
+        }
+        if (
+            "/pull/" in f"{path}/"
+            and host in review_hosts
+            and _is_own_pull_request(activity.url, own_login, ownership_cache) is False
+        ):
+            return "review"
+        if host in _LOCAL_HOSTS:
+            return "dev"
+        return "unknown"
+    if activity.source in {"tmux", "prompt"}:
+        return "dev" if activity.repo else "unknown"
+    if activity.source in {"history", "reflog"}:
+        return "unknown" if activity.source == "history" else "dev"
+    return None
+
+
+def _active_at(activities: list[Activity], instant: datetime) -> list[Activity]:
+    """Find all activity intervals covering an instant."""
+    return [activity for activity in activities if activity.start <= instant < activity.end]
+
+
+def _format_time(value: datetime) -> str:
+    """Format timeline timestamps as local ISO strings without microseconds."""
+    return value.isoformat(timespec="seconds")
+
+
+def _round_minutes(seconds: float) -> int:
+    """Round totals to 15 minutes, with a 15-minute floor when nonzero."""
+    rounded = int((seconds + _ROUNDING_SECONDS / 2) // _ROUNDING_SECONDS) * 15
+    return max(15, rounded) if seconds > 0 else 0
+
+
+def _block_seconds(block: TimelineBlock) -> float:
+    """Return the raw duration of a timeline block in seconds."""
+    return (
+        datetime.fromisoformat(block["end"])
+        - datetime.fromisoformat(block["start"])
+    ).total_seconds()
+
+
+def _minutes_value(seconds: float) -> float:
+    """Convert raw seconds to minutes for JSON child rows."""
+    return round(seconds / 60, 4)
+
+
+def _format_minutes(seconds: float) -> str:
+    """Format child time to nearest minute, preserving positive sub-minute time."""
+    minutes = int(seconds / 60 + 0.5)
+    if seconds > 0 and minutes == 0:
+        return "<1m"
+    return f"{minutes}m"
+
+
+def _repo_label(block: TimelineBlock) -> str:
+    """Choose the repository name for a no-issue dev contribution."""
+    repo = block.get("repo", "")
+    if repo:
+        return repo
+    label = block["label"]
+    return label.split(" / ", 1)[0] if " / " in label else "?"
+
+
+def _dev_children(
+    blocks: list[TimelineBlock], unknown_seconds: float
+) -> list[TimelineChild]:
+    """Aggregate issue, unknown, and repository time for one dev span."""
+    issue_seconds: dict[str, float] = {}
+    repo_seconds: dict[str, float] = {}
+    for block in blocks:
+        seconds = _block_seconds(block)
+        if seconds <= 0:
+            continue
+        issue = block["issue"]
+        if issue == "?":
+            repo = _repo_label(block)
+            repo_seconds[repo] = repo_seconds.get(repo, 0) + seconds
+        else:
+            issue_seconds[issue] = issue_seconds.get(issue, 0) + seconds
+
+    children: list[TimelineChild] = [
+        {"issue": issue, "minutes": _minutes_value(seconds)}
+        for issue, seconds in sorted(
+            issue_seconds.items(), key=lambda item: (-item[1], item[0])
+        )
+    ]
+    if unknown_seconds:
+        children.append(
+            {"issue": "unknown", "minutes": _minutes_value(unknown_seconds)}
+        )
+    children.extend(
+        [
+            {"repo": repo, "minutes": _minutes_value(seconds)}
+            for repo, seconds in sorted(
+                repo_seconds.items(), key=lambda item: (-item[1], item[0])
+            )
+        ]
+    )
+    return children
+
+
+def _presentation_timeline(
+    blocks: list[TimelineBlock], idle_seconds: int
+) -> list[TimelineBlock]:
+    """Build dev spans with child summaries and retain non-dev timeline rows."""
+    nondev = [block for block in blocks if block["kind"] != "dev"]
+
+    def nondev_context(block: TimelineBlock) -> frozenset[tuple[str, str, str]]:
+        """Identify non-dev classifications overlapping one dev slice."""
+        block_start = datetime.fromisoformat(block["start"])
+        block_end = datetime.fromisoformat(block["end"])
+        return frozenset(
+            (item["kind"], item["label"], item["issue"])
+            for item in nondev
+            if datetime.fromisoformat(item["start"]) < block_end
+            and datetime.fromisoformat(item["end"]) > block_start
+            and not (
+                item["kind"] in {"unknown", "review"}
+                and _block_seconds(item) < _TINY_FRAGMENT_SECONDS
+            )
+        )
+
+    dev = sorted(
+        (
+            (index, block)
+            for index, block in enumerate(blocks)
+            if block["kind"] == "dev"
+        ),
+        key=lambda item: item[1]["start"],
+    )
+    absorbed_nondev: set[int] = set()
+    rows: list[tuple[int, TimelineBlock]] = []
+
+    index = 0
+    while index < len(dev):
+        first_index, first = dev[index]
+        group = [first]
+        unknown_seconds = 0.0
+        end_index = index
+        while end_index + 1 < len(dev):
+            current = dev[end_index][1]
+            following = dev[end_index + 1][1]
+            current_end = datetime.fromisoformat(current["end"])
+            next_start = datetime.fromisoformat(following["start"])
+            gap_seconds = (next_start - current_end).total_seconds()
+            if (
+                gap_seconds < 0
+                or gap_seconds > idle_seconds
+                or nondev_context(current) != nondev_context(following)
+            ):
+                break
+
+            between_rows = [
+                block
+                for block in nondev
+                if datetime.fromisoformat(block["start"]) >= current_end
+                and datetime.fromisoformat(block["end"]) <= next_start
+            ]
+            tiny_interruptions = [
+                block
+                for block in between_rows
+                if block["kind"] in {"unknown", "review"}
+                and _block_seconds(block) < _TINY_FRAGMENT_SECONDS
+            ]
+            blockers = [
+                block for block in between_rows if block not in tiny_interruptions
+            ]
+            if blockers:
+                break
+            for interruption in tiny_interruptions:
+                unknown_seconds += _block_seconds(interruption)
+                absorbed_nondev.add(id(interruption))
+            group.append(following)
+            end_index += 1
+
+        child_values = _dev_children(group, unknown_seconds)
+        rows.append(
+            (
+                first_index,
+                {
+                    "start": first["start"],
+                    "end": group[-1]["end"],
+                    "kind": "dev",
+                    "label": "dev",
+                    "issue": "?",
+                    "children": child_values,
+                },
+            )
+        )
+        index = end_index + 1
+
+    dev_rows = [
+        row
+        for _, row in rows
+        if row["kind"] == "dev"
+    ]
+    for interruption in nondev:
+        if (
+            id(interruption) in absorbed_nondev
+            or interruption["kind"] not in {"unknown", "review"}
+            or _block_seconds(interruption) >= _TINY_FRAGMENT_SECONDS
+        ):
+            continue
+        interruption_start = datetime.fromisoformat(interruption["start"])
+        interruption_end = datetime.fromisoformat(interruption["end"])
+        target = next(
+            (
+                row
+                for row in dev_rows
+                if datetime.fromisoformat(row["start"]) <= interruption_start
+                and interruption_end <= datetime.fromisoformat(row["end"])
+            ),
+            None,
+        )
+        if target is None:
+            continue
+        children = target.get("children", [])
+        unknown_child = next(
+            (child for child in children if child.get("issue") == "unknown"), None
+        )
+        minutes = _minutes_value(_block_seconds(interruption))
+        if unknown_child is not None:
+            unknown_child["minutes"] = unknown_child["minutes"] + minutes
+        else:
+            child_index = next(
+                (index for index, child in enumerate(children) if "repo" in child),
+                len(children),
+            )
+            children.insert(child_index, {"issue": "unknown", "minutes": minutes})
+        absorbed_nondev.add(id(interruption))
+
+    for index, block in enumerate(blocks):
+        if block["kind"] == "dev" or id(block) in absorbed_nondev:
+            continue
+        previous = next(
+            (
+                row
+                for row_index, row in reversed(rows)
+                if row_index < index
+                and row["kind"] == block["kind"]
+                and row["label"] == block["label"]
+                and row["issue"] == block["issue"]
+                and row["end"] == block["start"]
+            ),
+            None,
+        )
+        if previous is not None:
+            previous["end"] = block["end"]
+        else:
+            rows.append(
+                (
+                    index,
+                    {
+                        "start": block["start"],
+                        "end": block["end"],
+                        "kind": block["kind"],
+                        "label": block["label"],
+                        "issue": block["issue"],
+                    },
+                )
+            )
+
+    rows.sort(
+        key=lambda item: (datetime.fromisoformat(item[1]["start"]), item[0])
+    )
+    return [block for _, block in rows]
+
+
+def _make_report(
+    activities: list[Activity],
+    prompts: list[CopilotPrompt],
+    repos: list[GitRepo],
+    pattern: re.Pattern[str],
+    own_login: str | None,
+    plugin_issues: dict[str, str],
+    idle_seconds: int = 180,
+) -> tuple[list[TimelineBlock], dict[str, int], dict[str, int]]:
+    """Sweep source intervals into presentation blocks and rounded totals."""
+    gh_cache: dict[str, str] = {}
+    ownership_cache: dict[str, bool | None] = {}
+    issue_cache: dict[tuple[str, str, str], str] = {}
+    boundaries_set = {
+        point for activity in activities for point in (activity.start, activity.end)
+    }
+    if boundaries_set:
+        first_point = min(boundaries_set)
+        last_point = max(boundaries_set)
+        midnight = first_point.replace(
+            hour=0, minute=0, second=0, microsecond=0
+        ) + timedelta(days=1)
+        while midnight < last_point:
+            boundaries_set.add(midnight)
+            midnight += timedelta(days=1)
+    boundaries = sorted(boundaries_set)
+    blocks: list[TimelineBlock] = []
+    for left, right in itertools.pairwise(boundaries):
+        if left >= right:
+            continue
+        active = _active_at(activities, left + (right - left) / 2)
+        if not active:
+            continue
+        kinds: dict[str, list[Activity]] = {}
+        for activity in active:
+            kind = _activity_kind(activity, own_login, ownership_cache)
+            if kind is not None:
+                kinds.setdefault(kind, []).append(activity)
+
+        selected: list[tuple[str, Activity]] = []
+        meetings = kinds.get("meeting", [])
+        if meetings:
+            selected.extend(("meeting", activity) for activity in meetings)
+        reviews = kinds.get("review", [])
+        if reviews:
+            selected.extend(("review", activity) for activity in reviews)
+        else:
+            devs = kinds.get("dev", [])
+            if devs:
+                tmux_devs = [item for item in devs if item.source in {"tmux", "prompt"}]
+                selected.extend(
+                    ("dev", item) for item in (tmux_devs[:1] if tmux_devs else devs[:1])
+                )
+            elif not meetings:
+                unknowns = kinds.get("unknown", [])
+                if unknowns:
+                    selected.append(("unknown", unknowns[0]))
+
+        for kind, activity in selected:
+            repo = _repo_for_path(activity.path, repos)
+            if repo is None and activity.repo:
+                repo = next((item for item in repos if item.name == activity.repo), None)
+            branch = activity.branch or ("" if repo is None else repo.branch)
+            issue_key = (activity.repo, branch, activity.path)
+            if activity.issue:
+                issue = activity.issue
+            elif issue_key in issue_cache:
+                issue = issue_cache[issue_key]
+            else:
+                issue = _first_issue(pattern, branch)
+                if not issue and branch in plugin_issues:
+                    issue = plugin_issues[branch]
+                if not issue and repo is not None:
+                    body = _branch_pr_body(repo, branch, gh_cache)
+                    issue = _first_issue(pattern, body)
+                if not issue:
+                    cwd_matches = [
+                        prompt
+                        for prompt in prompts
+                        if repo is not None
+                        and prompt["repo_path"] == str(repo.path)
+                    ]
+                    if cwd_matches:
+                        issue = _first_issue(pattern, cwd_matches[0]["prompt"])
+                issue_cache[issue_key] = issue
+            label = activity.label
+            if activity.source == "reflog" and repo is not None:
+                label = f"{repo.name} / {branch}"
+            block_start = _format_time(left)
+            block_end = _format_time(right)
+            if block_start == block_end:
+                continue
+            block: TimelineBlock = {
+                "start": block_start,
+                "end": block_end,
+                "kind": kind,
+                "label": label,
+                "issue": issue or "?",
+            }
+            if kind == "dev":
+                block["repo"] = activity.repo or ("" if repo is None else repo.name)
+            blocks.append(block)
+
+    seconds_by_kind: dict[str, float] = {}
+    seconds_by_issue: dict[str, float] = {}
+    for block in blocks:
+        block_start = datetime.fromisoformat(block["start"])
+        block_end = datetime.fromisoformat(block["end"])
+        duration = (block_end - block_start).total_seconds()
+        seconds_by_kind[block["kind"]] = seconds_by_kind.get(block["kind"], 0) + duration
+        seconds_by_issue[block["issue"]] = (
+            seconds_by_issue.get(block["issue"], 0) + duration
+        )
+    merged_blocks = _presentation_timeline(blocks, idle_seconds)
+    return (
+        merged_blocks,
+        {key: _round_minutes(value) for key, value in sorted(seconds_by_kind.items())},
+        {
+            key: _round_minutes(value)
+            for key, value in sorted(seconds_by_issue.items())
+        },
+    )
+
+
+def _report_data(
+    first_day: date,
+    last_day: date,
+    blocks: list[TimelineBlock],
+    by_kind: dict[str, int],
+    by_issue: dict[str, int],
+) -> dict[str, object]:
+    """Build the common JSON and text report representation."""
+    return {
+        "from": first_day.isoformat(),
+        "to": last_day.isoformat(),
+        "timeline": blocks,
+        "totals_by_kind_minutes": by_kind,
+        "totals_by_issue_minutes": by_issue,
+    }
+
+
+def _print_text(data: dict[str, object]) -> None:
+    """Print the timeline and rounded totals in a compact human-readable form."""
+    print(f"Today report: {data['from']} through {data['to']}")
+    print("Timeline")
+    blocks = data["timeline"]
+    block_list = _json_array(blocks)
+    first_day = data["from"]
+    last_day = data["to"]
+    multi_day = first_day != last_day
+    current_day = ""
+    if block_list:
+        for raw_block in block_list:
+            block = _json_object(raw_block)
+            if block is not None:
+                start = datetime.fromisoformat(str(block["start"]))
+                end = datetime.fromisoformat(str(block["end"]))
+                if multi_day and start.date().isoformat() != current_day:
+                    current_day = start.date().isoformat()
+                    print(current_day)
+                if block["kind"] == "dev":
+                    print(f"{start:%H:%M} - {end:%H:%M}  dev")
+                    children = _json_array(block.get("children"))
+                    if children is not None:
+                        for raw_child in children:
+                            child = _json_object(raw_child)
+                            if child is None:
+                                continue
+                            issue = child.get("issue")
+                            repo = child.get("repo")
+                            name = (
+                                "unknown"
+                                if issue == "unknown"
+                                else issue
+                                if isinstance(issue, str)
+                                else repo
+                            )
+                            minutes = child.get("minutes")
+                            if isinstance(name, str) and isinstance(
+                                minutes, (int, float)
+                            ):
+                                print(
+                                    f"    {name}: {_format_minutes(float(minutes) * 60)}"
+                                )
+                else:
+                    line = (
+                        f"{start:%H:%M} - {end:%H:%M}  {block['kind']:<7} "
+                        f"{block['label']}  [{block['issue']}]"
+                    )
+                    print(line)
+    else:
+        print("(no active intervals)")
+    for title, key in (
+        ("Totals by kind (minutes, rounded to 15)", "totals_by_kind_minutes"),
+        ("Totals by issue (minutes, rounded to 15)", "totals_by_issue_minutes"),
+    ):
+        print(title)
+        totals = data[key]
+        total_map = _json_object(totals)
+        if total_map:
+            for name, minutes in total_map.items():
+                print(f"  {name}: {minutes}")
+        else:
+            print("  (none)")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Generate a local timeline and per-kind/per-issue totals."""
+    import json
+
+    parser = argparse.ArgumentParser(
+        description="Reconstruct a local workday from ActivityWatch and other signals."
+    )
+    _ = parser.add_argument("date", nargs="?", help="ISO date or weekday")
+    _ = parser.add_argument("--from", dest="from_date", help="start date or weekday")
+    _ = parser.add_argument("--to", dest="to_date", help="end date or weekday")
+    _ = parser.add_argument("--json", action="store_true", help="emit JSON")
+    arguments = cast(dict[str, object], vars(parser.parse_args(argv)))
+    day_value = arguments["date"]
+    from_value = arguments["from_date"]
+    to_value = arguments["to_date"]
+    json_output = arguments["json"] is True
+    if day_value is not None and (from_value is not None or to_value is not None):
+        parser.error("use either a positional date or --from/--to, not both")
+    if (from_value is None) != (to_value is None):
+        parser.error("--from and --to must be used together")
+    if any(value is not None and not isinstance(value, str) for value in (day_value, from_value, to_value)):
+        parser.error("date values must be strings")
+    day_value = day_value if isinstance(day_value, str) else None
+    from_value = from_value if isinstance(from_value, str) else None
+    to_value = to_value if isinstance(to_value, str) else None
+    now = datetime.now().astimezone()
+    try:
+        start, requested_end, first_day, last_day = _date_window(
+            day_value, from_value, to_value, now
+        )
+    except argparse.ArgumentTypeError as error:
+        parser.error(str(error))
+    end = min(requested_end, now)
+    end = max(end, start)
+    try:
+        idle_seconds = int(os.environ.get("AW_IDLE_SECONDS", "180"))
+        prompt_minutes = int(os.environ.get("TODAY_PROMPT_MINUTES", "5"))
+        if idle_seconds < 0 or prompt_minutes < 0:
+            raise ValueError
+    except ValueError:
+        parser.error("AW_IDLE_SECONDS and TODAY_PROMPT_MINUTES must be non-negative integers")
+
+    activities = _activitywatch(start, end, idle_seconds)
+    activities.extend(_history(start, end))
+    repos = _git_repos()
+    prompts = _copilot_prompts(start, end, repos, prompt_minutes)
+    activities.extend(_prompt_activities(prompts, start, end))
+
+    for repo in repos:
+        for timestamp, branch, action in repo.reflog:
+            if not start <= timestamp < end:
+                continue
+            activities.append(
+                Activity(
+                    timestamp,
+                    min(timestamp + timedelta(minutes=1), end),
+                    "reflog",
+                    f"{repo.name} / {branch} ({action})",
+                    repo=repo.name,
+                    branch=branch,
+                    path=str(repo.path),
+                )
+            )
+
+    try:
+        user_data = _json_object(_gh_api("user"))
+    except RuntimeError as error:
+        _warn("GitHub", str(error))
+        user_data = None
+    own_login_value = None if user_data is None else user_data.get("login")
+    own_login = own_login_value if isinstance(own_login_value, str) else None
+    activities.extend(_gh_review_activities(start, end, own_login))
+    plugin_activities, plugin_issues = _plugin_sources(start, end)
+    activities.extend(plugin_activities)
+
+    pattern = _issue_pattern()
+    blocks, by_kind, by_issue = _make_report(
+        activities,
+        prompts,
+        repos,
+        pattern,
+        own_login,
+        plugin_issues,
+        idle_seconds,
+    )
+    data = _report_data(first_day, last_day, blocks, by_kind, by_issue)
+    if json_output:
+        print(json.dumps(data, indent=2))
+    else:
+        _print_text(data)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
