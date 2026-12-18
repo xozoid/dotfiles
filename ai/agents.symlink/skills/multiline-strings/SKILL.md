@@ -2,8 +2,8 @@
 name: multiline-strings
 description: >
   Layout of multiline string literals in Python source and tests. Use when
-  writing or editing inline test data, fixtures text, or any triple-quoted
-  string that is not a docstring.
+  writing or editing inline test data, fixtures text, any triple-quoted
+  string that is not a docstring, or a string split across adjacent literals.
 ---
 
 ## Start with an escaped newline
@@ -39,3 +39,13 @@ Sometimes `textwrap.dedent("""\ ... """)` reads better, such as when the text
 sits inside a deeply nested expression (parametrize rows) and column zero would
 break the visual structure. Prefer column zero by default and use `dedent` when
 indentation is clearly clearer. Keep the `\` after the quotes in both forms.
+
+## Adjacent literals
+
+When splitting a string across adjacent literals, the space between words ends
+the earlier line. No continuation line starts with a space.
+
+```python
+doc="UTC time the imported data was last updated, as of the last "
+"successful run",
+```
