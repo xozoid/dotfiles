@@ -23,3 +23,8 @@ url = "$PYPI_MIRROR"
 default = true
 EOF
 fi
+
+# Global argcomplete hook so every argcomplete-enabled script completes without per-tool registration
+export PATH="$HOME/.local/bin:$PATH"
+uv tool install --upgrade argcomplete
+activate-global-python-argcomplete --yes
