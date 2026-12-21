@@ -140,16 +140,22 @@ def _parse_timestamp(value: object) -> datetime | None:
     return parsed.astimezone()
 
 
-def _day_value(value: str, today: date) -> date:
-    """Resolve an ISO date or weekday name, with weekdays in the current week."""
+def _weekday_index(value: str) -> int | None:
+    """Return a weekday index for a full or three-letter weekday name."""
     candidate = value.strip().lower()
     if candidate in _WEEKDAYS:
-        monday = today - timedelta(days=today.weekday())
-        return monday + timedelta(days=_WEEKDAYS[candidate])
+        return _WEEKDAYS[candidate]
     if candidate[:3] in {name[:3] for name in _WEEKDAYS}:
         day_name = next(name for name in _WEEKDAYS if name.startswith(candidate[:3]))
-        monday = today - timedelta(days=today.weekday())
-        return monday + timedelta(days=_WEEKDAYS[day_name])
+        return _WEEKDAYS[day_name]
+    return None
+
+
+def _day_value(value: str, today: date) -> date:
+    """Resolve an ISO date or the most recent weekday on or before today."""
+    weekday_index = _weekday_index(value)
+    if weekday_index is not None:
+        return today - timedelta(days=(today.weekday() - weekday_index) % 7)
     try:
         return date.fromisoformat(value)
     except ValueError as error:
@@ -170,10 +176,14 @@ def _date_window(
         day = _day_value(one_day, today)
         first_day = last_day = day
     elif start_value is not None and end_value is not None:
+        start_is_weekday = _weekday_index(start_value) is not None
         first_day = _day_value(start_value, today)
         last_day = _day_value(end_value, today)
         if first_day > last_day:
-            raise argparse.ArgumentTypeError("--from date must not be after --to date")
+            if start_is_weekday:
+                first_day -= timedelta(days=7)
+            if first_day > last_day:
+                raise argparse.ArgumentTypeError("--from date must not be after --to date")
     else:
         first_day = last_day = today
     zone = now.tzinfo
