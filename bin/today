@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import itertools
 import math
 import os
@@ -11,8 +12,8 @@ import sys
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
-from typing import NotRequired, TypedDict, cast
-from urllib.parse import quote, urlencode, urlsplit
+from typing import Literal, NotRequired, TypedDict, cast
+from urllib.parse import quote, unquote, urlencode, urlsplit
 
 _DEFAULT_ISSUE_PATTERN = r"[A-Z][A-Z0-9]+-[0-9]+"
 _REQUEST_TIMEOUT = 5
@@ -23,8 +24,28 @@ _TINY_FRAGMENT_SECONDS = 60
 _REVIEW_MERGE_GAP_MULTIPLIER = 4
 _WORK_BREAK_SECONDS = 3 * 60 * 60
 _MIN_WORK_SESSION_SECONDS = 5 * 60
+_LUNCH_WINDOW = (time(11), time(14))
+_LUNCH_MIN_SECONDS = 20 * 60
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _TRUNK_BRANCHES = {"main", "master", "develop", "trunk"}
+_CONTEXT_BROWSE_SECONDS = 5 * 60
+_GITHUB_NON_OWNER_PATHS = {
+    "apps",
+    "enterprises",
+    "explore",
+    "features",
+    "login",
+    "marketplace",
+    "new",
+    "notifications",
+    "orgs",
+    "organizations",
+    "search",
+    "sessions",
+    "settings",
+    "sso",
+    "topics",
+}
 _EMAIL_HOSTS = {
     "outlook.cloud.microsoft",
     "outlook.office.com",
@@ -52,6 +73,7 @@ class Activity:
     path: str = ""
     url: str = ""
     issue: str = ""
+    title: str = ""
 
 
 @dataclass
@@ -323,6 +345,7 @@ def _activitywatch(start: datetime, end: datetime, idle_seconds: int) -> list[Ac
                         "web",
                         f"browser: {label or host or 'tab'}",
                         url=raw_url,
+                        title=str(data.get("title", "")).strip(),
                     )
                 )
     return activities
@@ -558,6 +581,18 @@ def _branch_parent(repo: GitRepo, branch: str) -> str:
                     ),
                     "",
                 )
+    elif repo.checkouts:
+        # NOTE: A deleted branch (often after its parent PR merged) has no
+        # reflog of its own. The source of its earliest recorded checkout is
+        # usually where `git checkout -b` created it.
+        parent = min(
+            (
+                (checkout_time, source_branch)
+                for checkout_time, source_branch, target in repo.checkouts
+                if target == branch and source_branch != branch
+            ),
+            default=(None, ""),
+        )[1]
     if (
         parent in _TRUNK_BRANCHES
         or parent.startswith("refs/")
@@ -942,6 +977,44 @@ def _first_issue(pattern: re.Pattern[str], text: str) -> str:
     return "" if match is None else match.group(0)
 
 
+def _url_path_issue(pattern: re.Pattern[str], url: str) -> str:
+    """Return the first URL path segment that is exactly an issue key.
+
+    NOTE: Query strings are skipped: search parameters such as `ie=UTF-8`
+    and encoded JQL such as `%3DRDTL-414` produce false keys.
+    """
+    for segment in urlsplit(url).path.split("/"):
+        if pattern.fullmatch(unquote(segment)):
+            return unquote(segment)
+    return ""
+
+
+def _title_issue(pattern: re.Pattern[str], title: str) -> str:
+    """Return the first bracketed issue key in a page title, as Jira writes it.
+
+    NOTE: Only `[KEY-1]` counts. Bare matches in titles include search terms
+    and encodings such as `UTF-8`.
+    """
+    for match in re.finditer(r"\[([^\]]+)\]", title):
+        if pattern.fullmatch(match.group(1)):
+            return match.group(1)
+    return ""
+
+
+def _browser_repo(host: str) -> str:
+    """Map a browser host to a repository through TODAY_BROWSER_REPO_MAP.
+
+    The variable holds `host-glob=repo` pairs separated by spaces or commas,
+    for example `lpul-glemon*.example.com=gleMON`.
+    """
+    host = host.lower()
+    for entry in os.environ.get("TODAY_BROWSER_REPO_MAP", "").replace(",", " ").split():
+        glob, separator, repo = entry.partition("=")
+        if separator and repo and fnmatch.fnmatchcase(host, glob.lower()):
+            return repo
+    return ""
+
+
 def _branch_pr_metadata(
     repo: GitRepo, branch: str, cache: dict[str, tuple[str, str]]
 ) -> tuple[str, str]:
@@ -1085,6 +1158,8 @@ def _plugin_sources(
                 kind = item.get("kind")
                 label = item.get("label")
                 issue_value = item.get("issue", "")
+                url_value = item.get("url", "")
+                title_value = item.get("title", "")
                 if (
                     block_start is None
                     or block_end is None
@@ -1092,6 +1167,8 @@ def _plugin_sources(
                     or kind not in {"meeting", "dev", "review", "unknown"}
                     or not isinstance(label, str)
                     or not isinstance(issue_value, str)
+                    or not isinstance(url_value, str)
+                    or not isinstance(title_value, str)
                 ):
                     warning = "ignored malformed block"
                     continue
@@ -1104,7 +1181,9 @@ def _plugin_sources(
                             clipped_end,
                             f"plugin:{kind}",
                             label,
+                            url=url_value,
                             issue=issue_value,
+                            title=title_value,
                         )
                     )
             if warning:
@@ -1171,7 +1250,9 @@ def _activity_kind(
             and _is_own_pull_request(activity.url, own_login, ownership_cache) is False
         ):
             return "review"
-        if host in _LOCAL_HOSTS:
+        if host in review_hosts and _github_repo_name(activity.url):
+            return "dev"
+        if host in _LOCAL_HOSTS or _browser_repo(host):
             return "dev"
         if _is_email_url(activity.url):
             return "email"
@@ -1188,6 +1269,14 @@ def _is_email_url(url: str) -> bool:
     parsed = urlsplit(url)
     host = (parsed.hostname or "").lower()
     return host in _EMAIL_HOSTS and parsed.path.lower().startswith("/mail")
+
+
+def _github_repo_name(url: str) -> str:
+    """Return the repository name from a GitHub repository page URL."""
+    segments = [segment for segment in urlsplit(url).path.split("/") if segment]
+    if len(segments) < 2 or segments[0].lower() in _GITHUB_NON_OWNER_PATHS:
+        return ""
+    return segments[1]
 
 
 def _active_at(activities: list[Activity], instant: datetime) -> list[Activity]:
@@ -1299,7 +1388,7 @@ def _dev_children(
     ]
     if unknown_seconds:
         children.append(
-            {"issue": "unknown", "minutes": _minutes_value(unknown_seconds)}
+            {"issue": "interruption", "minutes": _minutes_value(unknown_seconds)}
         )
     children.extend(
         [
@@ -1553,7 +1642,8 @@ def _presentation_timeline(
             continue
         children = target.get("children", [])
         unknown_child = next(
-            (child for child in children if child.get("issue") == "unknown"), None
+            (child for child in children if child.get("issue") == "interruption"),
+            None,
         )
         minutes = _minutes_value(_block_seconds(interruption))
         if unknown_child is not None:
@@ -1563,7 +1653,7 @@ def _presentation_timeline(
                 (index for index, child in enumerate(children) if "repo" in child),
                 len(children),
             )
-            children.insert(child_index, {"issue": "unknown", "minutes": minutes})
+            children.insert(child_index, {"issue": "interruption", "minutes": minutes})
         absorbed_nondev.add(id(interruption))
 
     for index, block in enumerate(filtered_blocks):
@@ -1682,6 +1772,52 @@ def _idle_gaps(
     return gaps
 
 
+def _lunch_spans(
+    idle_gaps: list[tuple[datetime, datetime]], lunch: timedelta | None
+) -> list[tuple[datetime, datetime]]:
+    """Pick one lunch span per day from the idle gaps around midday.
+
+    The longest idle gap of at least _LUNCH_MIN_SECONDS that overlaps
+    _LUNCH_WINDOW is lunch. A declared duration takes that much from the
+    gap's start, capped at the gap: active time is never lunch.
+    """
+    longest: dict[date, tuple[datetime, datetime]] = {}
+    for gap_start, gap_end in idle_gaps:
+        window_start = datetime.combine(gap_start.date(), _LUNCH_WINDOW[0], gap_start.tzinfo)
+        window_end = datetime.combine(gap_start.date(), _LUNCH_WINDOW[1], gap_start.tzinfo)
+        if (
+            gap_end <= window_start
+            or gap_start >= window_end
+            or (gap_end - gap_start).total_seconds() < _LUNCH_MIN_SECONDS
+        ):
+            continue
+        current = longest.get(gap_start.date())
+        if current is None or gap_end - gap_start > current[1] - current[0]:
+            longest[gap_start.date()] = (gap_start, gap_end)
+    spans: list[tuple[datetime, datetime]] = []
+    for day in sorted(longest):
+        gap_start, gap_end = longest[day]
+        if lunch is not None and gap_end - gap_start < lunch:
+            idle_text = _format_minutes((gap_end - gap_start).total_seconds())
+            _warn(
+                "lunch",
+                f"{day}: only {idle_text} of idle time near midday; lunch capped to that",
+            )
+        span_end = gap_end if lunch is None else min(gap_end, gap_start + lunch)
+        spans.append((gap_start, span_end))
+    return spans
+
+
+def _parse_duration(value: str) -> timedelta:
+    """Parse a duration such as `90m`, `1h`, `1h30m`, or bare minutes `70`."""
+    match = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m?)?", value.strip().lower())
+    if not value.strip() or match is None or not any(match.groups()):
+        msg = f"invalid duration: {value!r} (use 90m, 1h30m, or 70)"
+        raise argparse.ArgumentTypeError(msg)
+    hours, minutes = (int(group or 0) for group in match.groups())
+    return timedelta(hours=hours, minutes=minutes)
+
+
 def _subtract_intervals(
     intervals: list[tuple[datetime, datetime]],
     covered: list[tuple[datetime, datetime]],
@@ -1794,6 +1930,72 @@ def _parent_branch_issue(
     return ""
 
 
+def _inherit_browse_context(blocks: list[TimelineBlock], idle_seconds: int) -> None:
+    """Give short unattributed browsing the issue of the work around it.
+
+    A run of browser blocks with no issue, at most _CONTEXT_BROWSE_SECONDS
+    long, takes the kind, label, issue, and repository of its adjacent dev or
+    review blocks. Every adjacent neighbor (within idle_seconds) must be
+    attributed work and agree, so sign-in pages, searches, and new tabs
+    between two blocks of one issue fold into that issue.
+    """
+
+    def is_candidate(block: TimelineBlock) -> bool:
+        return (
+            block["issue"] == "?"
+            and block["kind"] in {"dev", "unknown"}
+            and block["label"].startswith("browser: ")
+        )
+
+    def gap(left: TimelineBlock, right: TimelineBlock) -> float:
+        return (
+            datetime.fromisoformat(right["start"]) - datetime.fromisoformat(left["end"])
+        ).total_seconds()
+
+    ordered = sorted(blocks, key=lambda block: datetime.fromisoformat(block["start"]))
+    index = 0
+    while index < len(ordered):
+        if not is_candidate(ordered[index]):
+            index += 1
+            continue
+        last = index
+        while (
+            last + 1 < len(ordered)
+            and is_candidate(ordered[last + 1])
+            and gap(ordered[last], ordered[last + 1]) <= idle_seconds
+        ):
+            last += 1
+        run = ordered[index : last + 1]
+        run_seconds = (
+            datetime.fromisoformat(run[-1]["end"]) - datetime.fromisoformat(run[0]["start"])
+        ).total_seconds()
+        neighbors: list[TimelineBlock] = []
+        if index > 0 and gap(ordered[index - 1], run[0]) <= idle_seconds:
+            neighbors.append(ordered[index - 1])
+        if last + 1 < len(ordered) and gap(run[-1], ordered[last + 1]) <= idle_seconds:
+            neighbors.append(ordered[last + 1])
+        contexts = {(neighbor["kind"], neighbor["issue"]) for neighbor in neighbors}
+        if (
+            run_seconds <= _CONTEXT_BROWSE_SECONDS
+            and len(contexts) == 1
+            and all(
+                neighbor["kind"] in {"dev", "review"} and neighbor["issue"] != "?"
+                for neighbor in neighbors
+            )
+        ):
+            source = neighbors[0]
+            repo = source.get("repo")
+            for block in run:
+                block["kind"] = source["kind"]
+                block["label"] = source["label"]
+                block["issue"] = source["issue"]
+                if repo is None:
+                    _ = block.pop("repo", None)
+                else:
+                    block["repo"] = repo
+        index = last + 1
+
+
 def _make_report(
     activities: list[Activity],
     prompts: list[CopilotPrompt],
@@ -1804,13 +2006,14 @@ def _make_report(
     idle_seconds: int = 180,
     gh_hosts: list[str] | None = None,
     live_end: datetime | None = None,
+    lunch: timedelta | Literal["auto"] | None = None,
 ) -> tuple[
     list[TimelineBlock], dict[str, int], dict[str, int], int, list[dict[str, object]]
 ]:
     """Sweep source intervals into presentation blocks and rounded totals."""
     gh_cache: dict[str, tuple[str, str]] = {}
     ownership_cache: dict[str, bool | None] = {}
-    issue_cache: dict[tuple[str, str, str, str], str] = {}
+    issue_cache: dict[tuple[str, str, str, str, str], str] = {}
     pr_cache: dict[str, tuple[str, str]] = {}
     comment_cache: dict[str, str] = {}
     boundaries_set = {
@@ -1868,14 +2071,31 @@ def _make_report(
             if repo is None and activity.repo:
                 repo = next((item for item in repos if item.name == activity.repo), None)
             branch = activity.branch or ("" if repo is None else repo.branch)
-            issue_key = (activity.repo, branch, activity.path, activity.url)
+            issue_key = (
+                activity.repo,
+                branch,
+                activity.path,
+                activity.url,
+                activity.title,
+            )
             if activity.issue:
                 issue = activity.issue
             elif issue_key in issue_cache:
                 issue = issue_cache[issue_key]
             else:
                 issue = _first_issue(pattern, branch)
-                if not issue and kind == "review" and activity.url:
+                if not issue and activity.url:
+                    issue = _url_path_issue(pattern, activity.url)
+                if not issue and activity.title:
+                    issue = _title_issue(pattern, activity.title)
+                if (
+                    not issue
+                    and activity.url
+                    and (
+                        kind == "review"
+                        or (kind == "dev" and "/pull/" in f"{activity.url}/")
+                    )
+                ):
                     title, body = _pull_request_metadata(
                         activity.url, gh_hosts, pr_cache
                     )
@@ -1948,9 +2168,20 @@ def _make_report(
                 "issue": issue or "?",
             }
             if kind == "dev":
-                block["repo"] = activity.repo or ("" if repo is None else repo.name)
+                web_host = urlsplit(activity.url).hostname or ""
+                block["repo"] = (
+                    activity.repo
+                    or ("" if repo is None else repo.name)
+                    or _browser_repo(web_host)
+                    or (
+                        _github_repo_name(activity.url)
+                        if activity.source == "web" and web_host not in _LOCAL_HOSTS
+                        else ""
+                    )
+                )
             blocks.append(block)
 
+    _inherit_browse_context(blocks, idle_seconds)
     occupied = _merge_intervals(
         [
             (datetime.fromisoformat(block["start"]), datetime.fromisoformat(block["end"]))
@@ -1967,6 +2198,15 @@ def _make_report(
         )
     ]
     idle_gaps = _idle_gaps(occupied, windows)
+    lunch_spans = (
+        _lunch_spans(idle_gaps, None if lunch == "auto" else lunch)
+        if lunch is not None
+        else []
+    )
+    if lunch is not None and not lunch_spans:
+        _warn("lunch", "no idle gap of 20m or more overlaps 11:00-14:00")
+    # NOTE: Lunch leaves the idle gaps, so it counts toward no total at all.
+    idle_gaps = _subtract_intervals(idle_gaps, lunch_spans)
 
     seconds_by_kind: dict[str, float] = {}
     seconds_by_issue: dict[str, float] = {}
@@ -1994,9 +2234,10 @@ def _make_report(
                 intervals
             )
     idle_total = sum((gap_end - gap_start).total_seconds() for gap_start, gap_end in idle_gaps)
+    # NOTE: Idle gaps count toward the worked total and the idle kind, but
+    # not toward any issue, so "?" holds only unattributed activity.
     if idle_total:
         seconds_by_kind["idle"] = idle_total
-        seconds_by_issue["?"] = seconds_by_issue.get("?", 0) + idle_total
     merged_blocks = _presentation_timeline(blocks, idle_seconds)
     _attach_covered_detail(merged_blocks, blocks, idle_gaps)
     shown_idle = _subtract_intervals(
@@ -2017,10 +2258,20 @@ def _make_report(
             "end": _format_time(gap_end),
             "kind": "idle",
             "label": "no activity",
-            "issue": "?",
+            "issue": "",
         }
         for gap_start, gap_end in shown_idle
         if (gap_end - gap_start).total_seconds() >= _TINY_FRAGMENT_SECONDS
+    )
+    merged_blocks.extend(
+        {
+            "start": _format_time(lunch_start),
+            "end": _format_time(lunch_end),
+            "kind": "lunch",
+            "label": "not counted",
+            "issue": "",
+        }
+        for lunch_start, lunch_end in lunch_spans
     )
     merged_blocks.sort(key=lambda block: datetime.fromisoformat(block["start"]))
     return (
@@ -2031,17 +2282,13 @@ def _make_report(
             for key, value in sorted(seconds_by_issue.items())
         },
         _round_minutes(sum(seconds_by_kind.values())),
-        _unattributed_breakdown(blocks, idle_gaps),
+        _unattributed_breakdown(blocks),
     )
 
 
-def _unattributed_breakdown(
-    blocks: list[TimelineBlock], idle_gaps: list[tuple[datetime, datetime]]
-) -> list[dict[str, object]]:
+def _unattributed_breakdown(blocks: list[TimelineBlock]) -> list[dict[str, object]]:
     """Split the "?" issue total into sources, each with its time spans."""
     intervals: dict[str, list[tuple[datetime, datetime]]] = {}
-    if idle_gaps:
-        intervals["idle (no activity)"] = list(idle_gaps)
     for block in blocks:
         if block["issue"] != "?":
             continue
@@ -2062,10 +2309,9 @@ def _unattributed_breakdown(
         seconds = sum((end - start).total_seconds() for start, end in merged)
         display: list[tuple[datetime, datetime]] = []
         for start, end in merged:
-            # NOTE: Display spans bridge short gaps; idle gaps stay exact.
+            # NOTE: Display spans bridge short gaps.
             if (
                 display
-                and not source.startswith("idle")
                 and (start - display[-1][1]).total_seconds() <= _ROUNDING_SECONDS
             ):
                 display[-1] = (display[-1][0], end)
@@ -2097,11 +2343,22 @@ def _report_data(
     unattributed: list[dict[str, object]],
 ) -> dict[str, object]:
     """Build the common JSON and text report representation."""
+    idle_minutes = by_kind.get("idle", 0)
+    lunch_seconds = sum(
+        (
+            datetime.fromisoformat(block["end"]) - datetime.fromisoformat(block["start"])
+        ).total_seconds()
+        for block in blocks
+        if block["kind"] == "lunch"
+    )
     return {
         "from": first_day.isoformat(),
         "to": last_day.isoformat(),
         "timeline": blocks,
         "total_minutes": total_minutes,
+        "active_minutes": max(total_minutes - idle_minutes, 0),
+        "idle_minutes": idle_minutes,
+        "lunch_minutes": round(lunch_seconds / 60),
         "totals_by_kind_minutes": by_kind,
         "totals_by_issue_minutes": by_issue,
         "unattributed": unattributed,
@@ -2110,7 +2367,7 @@ def _report_data(
 
 def _is_known_issue(issue: object) -> bool:
     """Return whether a timeline issue value names a real tracker issue."""
-    return isinstance(issue, str) and issue not in {"", "?", "unknown"}
+    return isinstance(issue, str) and issue not in {"", "?", "interruption"}
 
 
 def _format_total(minutes: object) -> str:
@@ -2227,7 +2484,8 @@ def _print_text(data: dict[str, object]) -> None:
             if kind not in {"dev", "review"}:
                 span = _format_timeline_range(start, end)
                 label = _short_label(str(block["label"]))
-                print(f"{span}  {kind:<7} {label}  [{block['issue']}]")
+                suffix = "" if kind in {"idle", "lunch"} else f"  [{block['issue']}]"
+                print(f"{span}  {kind:<7} {label}{suffix}")
                 continue
             print(f"{_format_timeline_range(start, end)}  {kind}")
             timed: dict[tuple[str, str], list[dict[str, object]]] = {}
@@ -2246,7 +2504,16 @@ def _print_text(data: dict[str, object]) -> None:
                 print(f"    {_timed_group_line(child_kind, label, stretches)}")
     else:
         print("(no active intervals)")
-    print(f"Total worked: {_format_total(data['total_minutes'])}")
+    total = _format_total(data["total_minutes"])
+    active = _format_total(data.get("active_minutes"))
+    idle = _format_total(data.get("idle_minutes"))
+    lunch_minutes = data.get("lunch_minutes")
+    lunch_note = (
+        f"; lunch {_format_total(lunch_minutes)} not counted"
+        if isinstance(lunch_minutes, int) and lunch_minutes
+        else ""
+    )
+    print(f"Total worked: {total} (active {active}, idle {idle}{lunch_note})")
     for title, key in (
         (
             f"Totals by kind (rounded up to {_ROUNDING_MINUTES}m)",
@@ -2282,7 +2549,31 @@ def main(argv: list[str] | None = None) -> int:
     _ = parser.add_argument("--from", dest="from_date", help="start date or weekday")
     _ = parser.add_argument("--to", dest="to_date", help="end date or weekday")
     _ = parser.add_argument("--json", action="store_true", help="emit JSON")
+    _ = parser.add_argument(
+        "--lunch",
+        nargs="?",
+        const="auto",
+        metavar="DURATION",
+        help=(
+            "exclude lunch: the longest idle gap of 20m+ overlapping 11:00-14:00,"
+            " or DURATION (90m, 1h30m) from its start"
+        ),
+    )
     arguments = cast(dict[str, object], vars(parser.parse_args(argv)))
+    lunch_value = arguments["lunch"]
+    lunch: timedelta | Literal["auto"] | None = None
+    if lunch_value == "auto":
+        lunch = "auto"
+    elif isinstance(lunch_value, str):
+        try:
+            lunch = _parse_duration(lunch_value)
+        except argparse.ArgumentTypeError as error:
+            # NOTE: `today --lunch fri` hands the date to --lunch's optional
+            # value; give it back to the positional date.
+            if arguments["date"] is not None:
+                parser.error(str(error))
+            arguments["date"] = lunch_value
+            lunch = "auto"
     day_value = arguments["date"]
     from_value = arguments["from_date"]
     to_value = arguments["to_date"]
@@ -2362,6 +2653,7 @@ def main(argv: list[str] | None = None) -> int:
         idle_seconds,
         gh_hosts,
         end if end < requested_end else None,
+        lunch,
     )
     data = _report_data(
         first_day, last_day, blocks, by_kind, by_issue, total_minutes, unattributed

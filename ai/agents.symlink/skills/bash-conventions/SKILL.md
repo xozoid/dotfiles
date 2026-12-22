@@ -24,6 +24,17 @@ description: >-
   inlining it in the shell command.
 - Avoid `for`/`while`/`case` loops and `$(...)`/backtick command substitution in
   shell commands; use `grep -rl`, `git grep`, pipes, or a `.scratch/` script.
+- Put temporary files in the repo's `.scratch/`, never `/tmp` or `/var/tmp`.
+  Redirecting output into `/tmp` is hard-denied.
+- Run Python as `python .scratch/<name>.py`, `python tools/<name>.py`, or
+  `python -m pytest|ruff|basedpyright|coverage`. Don't use `python -c` or
+  `python - <<EOF`; they need manual approval.
+- Never use `find ... | xargs` or `xargs sh -c`; write a `.scratch/` script.
+- Run unrelated commands as separate tool calls instead of chaining them with
+  `;` or `&&`. One unapproved segment, such as an unlisted program or a path
+  outside the repo, makes the whole chain prompt.
+- Don't wrap commands in `env`, `timeout`, `time`, or `nohup`; wrapped commands
+  always prompt. Plain `VAR=value cmd` prefixes are fine.
 
 ## Python venv
 
