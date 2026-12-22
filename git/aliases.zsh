@@ -8,6 +8,30 @@ alias gsha='git rev-parse HEAD'
 alias gundo='git reset --soft HEAD^'
 alias gsnut='git status --short --untracked-files=no'
 
+# Diff the current branch from its fork point on the main branch.
+unalias gdf 2>/dev/null
+unalias gdfs 2>/dev/null
+gdf() {
+    local base base_ref upstream fork_point
+
+    base=$(git_main_branch) || return
+    base_ref="$base"
+    upstream=$(git rev-parse --abbrev-ref --symbolic-full-name "${base}@{upstream}" 2>/dev/null) &&
+        base_ref="$upstream"
+    if [[ "$base_ref" == "$base" ]] && git rev-parse --verify --quiet "refs/remotes/origin/$base^{commit}" >/dev/null; then
+        base_ref="origin/$base"
+    fi
+
+    fork_point=$(git merge-base --fork-point "$base_ref" HEAD 2>/dev/null)
+    if [[ -z "$fork_point" ]]; then
+        fork_point=$(git merge-base "$base_ref" HEAD) || return
+    fi
+    git diff "$fork_point" "$@"
+}
+gdfs() {
+    gdf --stat "$@"
+}
+
 # Delete every local branch except the current branch; use -n to preview.
 gbDo() {
     local current branch dry_run=0 result=0
