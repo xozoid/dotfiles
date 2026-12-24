@@ -170,8 +170,13 @@ gppr() {
         return 1
     }
 
-    git fetch --all --prune &&
-    git switch main &&
-    git pull --ff-only &&
+    git fetch --all --prune || return
+
+    # main may be checked out in another worktree; detach at origin/main then
+    if git worktree list --porcelain | grep -qx 'branch refs/heads/main'; then
+        git switch --detach origin/main
+    else
+        git switch main && git pull --ff-only
+    fi &&
     git branch -D "$branch"
 }
