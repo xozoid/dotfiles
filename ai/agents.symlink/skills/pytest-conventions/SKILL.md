@@ -8,7 +8,9 @@ description: >
 ## Test file layout
 
 Mirror the source tree under `tests/`. Each source file gets at least one test
-file with the same name prefixed by `test_`.
+file with the same name prefixed by `test_`. An explicit test-path mapping
+(for example, a mapping verified by `pytest --iso`) may use a different
+test filename.
 
 ```
 nummus/controllers/common.py  →  tests/controllers/test_common.py

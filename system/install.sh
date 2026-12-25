@@ -13,6 +13,34 @@ fi
 
 sudo apt install -y dnsutils btop
 
+# btop uses ROCm SMI for AMD and performance counters for Intel GPUs.
+# Detect DRM devices instead of the CPU vendor, including on hybrid systems.
+if [ -z "$IS_WSL" ]; then
+  for vendor_file in /sys/class/drm/card[0-9]*/device/vendor; do
+    [ -r "$vendor_file" ] || continue
+    case $(cat "$vendor_file") in
+      0x1002) has_amd_gpu=1 ;;
+      0x8086) has_intel_gpu=1 ;;
+    esac
+  done
+
+  if [ -n "${has_amd_gpu:-}" ]; then
+    if apt-cache show rocm-smi >/dev/null 2>&1 && apt-cache show librocm-smi-dev >/dev/null 2>&1; then
+      # The development package supplies the unversioned library btop loads.
+      sudo apt install -y rocm-smi librocm-smi-dev
+    else
+      echo "btop AMD monitoring needs ROCm SMI; no rocm-smi package is available in the configured apt repositories." >&2
+    fi
+  fi
+
+  if [ -n "${has_intel_gpu:-}" ]; then
+    sudo apt install -y libcap2-bin
+    # Match upstream's make setcap; package upgrades may remove these capabilities.
+    btop_bin=$(readlink -f "$(command -v btop)")
+    sudo setcap 'cap_perfmon,cap_dac_read_search=ep' "$btop_bin"
+  fi
+fi
+
 # Serial port access without sudo (takes effect at next login). On WSL this
 # covers USB devices attached with usbipd.
 if ! id -nG "$USER" | tr ' ' '\n' | grep -qx dialout; then

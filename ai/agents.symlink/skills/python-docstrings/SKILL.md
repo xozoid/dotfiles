@@ -9,7 +9,9 @@ description:
 
 DO add docstrings to:
 
-- Everything
+- Everything except overrides
+
+Do not add docstrings to overrides; they use the superclass documentation.
 
 MAY add docstrings to:
 
