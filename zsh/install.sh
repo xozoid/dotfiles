@@ -14,14 +14,20 @@ if [ "$(getent passwd "$(id -un)" | cut -d: -f7)" != "$ZSH_BIN" ]; then
     sudo chsh -s "$ZSH_BIN" "$(id -un)"
   else
     # Domain accounts come from SSSD, not /etc/passwd, so chsh can't change them.
-    # IS maintains sssd.conf, so override its default_shell with a conf.d drop-in.
+    # IS maintains sssd.conf, so add a conf.d drop-in. override_shell replaces the
+    # loginShell AD sends; default_shell would only apply when AD sends none.
+    sudo apt install sssd-tools -y
     domain=$(sudo sed -n 's|^\[domain/\(.*\)\]$|\1|p' /etc/sssd/sssd.conf | head -n1)
     conf=/etc/sssd/conf.d/50-dotfiles-shell.conf
-    printf '[domain/%s]\ndefault_shell = %s\n' "$domain" "$ZSH_BIN" | sudo tee "$conf" >/dev/null
+    printf '[domain/%s]\noverride_shell = %s\n' "$domain" "$ZSH_BIN" | sudo tee "$conf" >/dev/null
     sudo chmod 600 "$conf"
-    sudo systemctl restart sssd
-    sudo apt install sssd-tools -y
-    sudo sss_cache -u "$(id -un)"
+    # One sudo call: a new one while sssd restarts fails its PAM account check.
+    sudo sh -c 'systemctl restart sssd && sss_cache -u "$1"' sh "$(id -un)"
+    # Wait for sssd to serve the new shell so later installers can use sudo.
+    for _ in $(seq 30); do
+      [ "$(getent passwd "$(id -un)" | cut -d: -f7)" = "$ZSH_BIN" ] && break
+      sleep 1
+    done
   fi
 fi
 
