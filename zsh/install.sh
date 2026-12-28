@@ -20,6 +20,7 @@ if [ "$(getent passwd "$(id -un)" | cut -d: -f7)" != "$ZSH_BIN" ]; then
     printf '[domain/%s]\ndefault_shell = %s\n' "$domain" "$ZSH_BIN" | sudo tee "$conf" >/dev/null
     sudo chmod 600 "$conf"
     sudo systemctl restart sssd
+    sudo apt install sssd-tools -y
     sudo sss_cache -u "$(id -un)"
   fi
 fi
