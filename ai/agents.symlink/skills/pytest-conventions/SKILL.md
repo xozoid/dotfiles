@@ -8,14 +8,21 @@ description: >
 ## Test file layout
 
 Mirror the source tree under `tests/`. Each source file gets at least one test
-file with the same name prefixed by `test_`. An explicit test-path mapping
-(for example, a mapping verified by `pytest --iso`) may use a different
-test filename.
+file named for its module with the `test_` prefix. Strip leading underscores
+from a private module's name when the resulting name is unambiguous.
+Coverage-isolate resolves this name automatically. Use `test_base.py` for
+`_base.py` and avoid `test__base.py`. If stripping underscores would give
+multiple modules the same test filename, use distinct filenames and explicit
+test-path mappings where needed.
 
 ```
 nummus/controllers/common.py  →  tests/controllers/test_common.py
-nummus/models/item.py         →  tests/models/test_item.py
+nummus/models/item.py          →  tests/models/test_item.py
+nummus/models/_base.py         →  tests/models/test_base.py
 ```
+
+An explicit test-path mapping (for example, a mapping verified by
+`pytest --iso`) may use a different test filename.
 
 Complex source files may be split into multiple topic-focused test files inside
 a sub-directory named after the source module:
