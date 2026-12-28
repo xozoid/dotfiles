@@ -8,6 +8,20 @@ alias gsha='git rev-parse HEAD'
 alias gundo='git reset --soft HEAD^'
 alias gsnut='git status --short --untracked-files=no'
 
+# Per-repo override: git config dotfiles.mainBranch <name>
+if (( ! $+functions[_omz_git_main_branch] )); then
+  functions -c git_main_branch _omz_git_main_branch
+  git_main_branch() {
+    local branch
+    branch=$(command git config --get dotfiles.mainBranch 2>/dev/null)
+    if [[ -n $branch ]]; then
+      echo $branch
+      return 0
+    fi
+    _omz_git_main_branch
+  }
+fi
+
 # Diff the current branch from its fork point on the main branch.
 unalias gdf 2>/dev/null
 unalias gdfs 2>/dev/null
