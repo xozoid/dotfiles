@@ -2,12 +2,17 @@
 #
 # ActivityWatch server for local time tracking (aw-watcher-web and friends).
 #
+# requires: python tmux
+#
 # Runs as a systemd user unit bound to localhost only. From another machine,
 # reach it over SSH with: LocalForward 5600 127.0.0.1:5600
 # AW_HOST and AW_PORT (e.g. in ~/.localrc) override the bind address; rerun
 # this installer after changing them.
 set -e
 . "$(dirname "$0")/../script/env.sh"
+
+require_cmd uv python
+require_cmd tmux tmux
 
 # aw-core reads bucket dates with iso8601.parse_date, which peewee 4 breaks
 # by returning datetime objects instead of strings.

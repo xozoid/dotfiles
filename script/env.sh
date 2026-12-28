@@ -25,3 +25,30 @@ if [ -z "${IS_SEL+x}" ]; then
 fi
 
 export IS_WSL IS_SEL
+
+prepend_path() {
+  case ":${PATH:-}:" in
+    *":$1:"*) ;;
+    *) PATH="$1${PATH:+:$PATH}" ;;
+  esac
+}
+
+# Make tools installed by earlier topics available to later installers.
+prepend_path "$HOME/.local/bin"
+prepend_path "$HOME/.cargo/bin"
+prepend_path "$HOME/go/bin"
+prepend_path "/usr/local/go/bin"
+prepend_path "$HOME/.local/share/fnm"
+export PATH
+
+require_cmd() {
+  required_command=$1
+  required_topic=$2
+  if ! command -v "$required_command" >/dev/null 2>&1; then
+    installer_topic=${INSTALLER_TOPIC:-${0%/install.sh}}
+    installer_topic=${installer_topic##*/}
+    printf '%s: %s not found. Run %s/install.sh first.\n' \
+      "$installer_topic" "$required_command" "$required_topic" >&2
+    exit 1
+  fi
+}

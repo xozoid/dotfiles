@@ -1,8 +1,10 @@
 #!/bin/sh
+# requires: system
 set -e
 . "$(dirname "$0")/../script/env.sh"
 
-sudo apt install curl -y
+require_cmd curl system
+
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
 # SEL domain: use the Artifactory PyPI mirror

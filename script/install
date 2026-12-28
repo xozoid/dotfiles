@@ -8,14 +8,19 @@
 
 set -e
 
-DOTFILES=$HOME/.dotfiles
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+DOTFILES=${DOTFILES:-$HOME/.dotfiles}
 LOG=$DOTFILES/install.log
 SKIP_WINDOW=$((24 * 60 * 60))
 
-. "$DOTFILES/script/env.sh"
+. "$SCRIPT_DIR/env.sh"
 
 force=false
-[ "$1" = "--force" ] && force=true
+list_only=false
+case "${1:-}" in
+  --force) force=true ;;
+  --list) list_only=true ;;
+esac
 
 log() {
   printf '%s %s %s %s\n' "$(date -Iseconds)" "$(date +%s)" "$1" "$2" >> "$LOG"
@@ -30,10 +35,73 @@ last_success() {
 ran_apt_update=false
 now=$(date +%s)
 
-# find the installers and run them in sorted order
-for file in $(find -H "$DOTFILES" -maxdepth 2 -name "install.sh" -not -path "*.git*" | sort)
-do
+# Keep topics alphabetical as the stable tie-break order.
+installers=$(find -H "$DOTFILES" -maxdepth 2 -name "install.sh" -not -path "*.git*" | sort)
+topics=
+for file in $installers; do
   name=${file#"$DOTFILES"/}
+  topic=${name%/install.sh}
+  topics="$topics $topic"
+done
+
+for file in $installers; do
+  name=${file#"$DOTFILES"/}
+  topic=${name%/install.sh}
+  requires=$(sed -n 's/^# requires:[[:space:]]*//p' "$file" | head -n 1)
+  for dependency in $requires; do
+    case " $topics " in
+      *" $dependency "*) ;;
+      *)
+        printf '%s: unknown required topic "%s"\n' "$topic" "$dependency" >&2
+        exit 1
+        ;;
+    esac
+  done
+done
+
+# Topological sort: repeatedly pick the alphabetically first topic whose
+# requirements are already ordered.
+remaining=$topics
+ordered_topics=
+while [ -n "$remaining" ]; do
+  selected=
+  next_remaining=
+  for topic in $remaining; do
+    if [ -z "$selected" ]; then
+      file=$DOTFILES/$topic/install.sh
+      requires=$(sed -n 's/^# requires:[[:space:]]*//p' "$file" | head -n 1)
+      ready=true
+      for dependency in $requires; do
+        case " $ordered_topics " in
+          *" $dependency "*) ;;
+          *) ready=false; break ;;
+        esac
+      done
+      if $ready; then
+        selected=$topic
+        continue
+      fi
+    fi
+    next_remaining="$next_remaining $topic"
+  done
+  if [ -z "$selected" ]; then
+    printf 'Unable to order installers: dependency cycle among:%s\n' "$remaining" >&2
+    exit 1
+  fi
+  ordered_topics="$ordered_topics $selected"
+  remaining=$next_remaining
+done
+
+if $list_only; then
+  for topic in $ordered_topics; do
+    printf '%s/install.sh\n' "$topic"
+  done
+  exit 0
+fi
+
+for topic in $ordered_topics; do
+  name=$topic/install.sh
+  file=$DOTFILES/$name
   if [ -n "$IS_WSL" ] && [ -f "$(dirname "$file")/.nowsl" ]; then
     printf "\r\033[00;33mSkipping ${name} (not for WSL)\033[0m\n"
     continue
@@ -52,6 +120,8 @@ do
   fi
 
   printf "\r\033[00;34mRunning ${name}\033[0m\n"
+  INSTALLER_TOPIC=$topic
+  export INSTALLER_TOPIC
   if sh -e -c "${file}"; then
     log ok "$name"
   else

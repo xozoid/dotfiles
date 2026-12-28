@@ -1,8 +1,10 @@
 #!/bin/sh
+# requires: flatpak
 set -e
+. "$(dirname "$0")/../script/env.sh"
 
-sudo apt install flatpak -y
-flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+require_cmd flatpak flatpak
+
 flatpak install -y flathub org.flameshot.Flameshot
 
 case ":${XDG_CURRENT_DESKTOP:-}:" in

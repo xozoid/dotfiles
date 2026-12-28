@@ -1,9 +1,11 @@
 #!/bin/sh
+# requires: system
 set -e
 . "$(dirname "$0")/../script/env.sh"
 
+require_cmd curl system
+
 # Install fnm
-sudo apt install curl -y
 curl -fsSL https://fnm.vercel.app/install | bash -s -- --skip-shell
 
 # Run fnm

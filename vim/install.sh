@@ -1,10 +1,13 @@
 #!/bin/sh
+# requires: system
 set -e
 . "$(dirname "$0")/../script/env.sh"
 
+require_cmd curl system
+
 # Build and install neovim from source
 # ripgrep for searching in vim
-sudo apt install ninja-build gettext cmake unzip curl build-essential ripgrep -y
+sudo apt install ninja-build gettext cmake unzip build-essential ripgrep -y
 cd /var/tmp
 rm -rf neovim-stable
 curl -L https://github.com/neovim/neovim/archive/refs/tags/stable.tar.gz -o neovim.tar.gz

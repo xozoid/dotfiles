@@ -33,9 +33,13 @@ There's a few special files in the hierarchy.
   is expected to setup autocomplete.
 - **topic/install.sh**: Any file named `install.sh` is executed when you run
   `script/install`. To avoid being loaded automatically, its extension is `.sh`,
-  not `.zsh`. Installers run in sorted order, are logged to `install.log`, and
-  are skipped if they succeeded within the last 24 hours
-  (`script/install --force` runs them all). Platform checks live in
+  not `.zsh`. Installers run in alphabetical order unless a `# requires: topic`
+  header declares other topics as prerequisites, which then run first. An
+  installer run alone checks its prerequisites with `require_cmd` and names the
+  installer to run first. They are logged to `install.log` and
+  skipped if they succeeded within the last 24 hours
+  (`script/install --force` runs them all). `script/install --list` prints the
+  planned order without running installers. Platform checks live in
   `script/env.sh`, which every installer sources so it also works when run
   alone. It loads `~/.localrc` and exports `IS_WSL` and `IS_SEL`. Work-network
   steps run only when `~/.localrc` exports `SEL_AD_DOMAIN` and the related

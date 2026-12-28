@@ -1,5 +1,9 @@
 #!/bin/sh
+# requires: git
 set -e
+. "$(dirname "$0")/../script/env.sh"
+
+require_cmd git git
 
 sudo apt install zsh -y
 

@@ -11,7 +11,8 @@ if ! locale -a | grep -qix 'en_US.utf8'; then
   sudo locale-gen en_US.UTF-8
 fi
 
-sudo apt install -y dnsutils btop
+# curl is shared by the fnm, fonts, go, python, rust and vim installers.
+sudo apt install -y curl dnsutils btop
 
 # btop uses ROCm SMI for AMD and performance counters for Intel GPUs.
 # Detect DRM devices instead of the CPU vendor, including on hybrid systems.
