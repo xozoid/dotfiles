@@ -7,7 +7,12 @@ then
   source ~/.localrc
 fi
 
-if [[ "$TERM_PROGRAM" == "vscode" || -n "$VSCODE_IPC_HOOK_CLI" || -n "$VSCODE_GIT_IPC_HANDLE" ]] then
+is_vscode=false
+if [[ "$TERM_PROGRAM" == "vscode" || -n "$VSCODE_IPC_HOOK_CLI" || -n "$VSCODE_GIT_IPC_HANDLE" ]]; then
+  is_vscode=true
+fi
+
+if $is_vscode; then
   return
 fi
 
@@ -27,7 +32,7 @@ ZSH_CUSTOM=$HOME/.oh-my-zsh/custom
 
 ZSH_THEME="powerlevel10k/powerlevel10k"
 
-if [[ $(hostname) == "scruffy" ]]; then
+if $is_vscode; then
     ZSH_TMUX_AUTOSTART=false
 else
     ZSH_TMUX_AUTOSTART=true
