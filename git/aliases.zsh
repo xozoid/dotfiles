@@ -173,10 +173,11 @@ gfl() {
 }
 
 gppr() {
-    local branch
+    local branch main
     branch=$(git branch --show-current) || return
+    main=$(git_main_branch) || return
 
-    [[ -n "$branch" && "$branch" != "main" ]] || return 1
+    [[ -n "$branch" && "$branch" != "$main" ]] || return 1
 
     # Verify the current branch has a merged PR
     [[ "$(gh pr view "$branch" --json state --jq '.state')" == "MERGED" ]] || {
@@ -186,11 +187,11 @@ gppr() {
 
     git fetch --all --prune || return
 
-    # main may be checked out in another worktree; detach at origin/main then
-    if git worktree list --porcelain | grep -qx 'branch refs/heads/main'; then
-        git switch --detach origin/main
+    # the main branch may be checked out in another worktree; detach at origin/$main then
+    if git worktree list --porcelain | grep -qx "branch refs/heads/$main"; then
+        git switch --detach "origin/$main"
     else
-        git switch main && git pull --ff-only
+        git switch "$main" && git pull --ff-only
     fi &&
     git branch -D "$branch"
 }
