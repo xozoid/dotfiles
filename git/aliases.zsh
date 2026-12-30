@@ -7,6 +7,7 @@ alias gdms='git diff $(git_main_branch) --stat'
 alias gsha='git rev-parse HEAD'
 alias gundo='git reset --soft HEAD^'
 alias gsnut='git status --short --untracked-files=no'
+alias gad='git add $(git ls-files --deleted)'
 
 # Per-repo override: git config dotfiles.mainBranch <name>
 if (( ! $+functions[_omz_git_main_branch] )); then
