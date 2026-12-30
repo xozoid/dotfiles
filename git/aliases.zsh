@@ -87,6 +87,8 @@ gbDo() {
 # Delete only branches already represented by the main branch, including squash merges.
 # Replaces oh-my-zsh's `gbd` alias, which must be removed before this definition parses.
 unalias gbd 2>/dev/null
+unalias gbda 2>/dev/null
+alias gbda='gbd -a'
 gbd() {
     local dry_run=0 all=0 base base_ref upstream current branch merge_base temp_commit cherry_result result=0
     local -a branches
