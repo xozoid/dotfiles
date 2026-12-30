@@ -7,7 +7,15 @@ alias gdms='git diff $(git_main_branch) --stat'
 alias gsha='git rev-parse HEAD'
 alias gundo='git reset --soft HEAD^'
 alias gsnut='git status --short --untracked-files=no'
-alias gad='git add $(git ls-files --deleted)'
+
+# Stage deleted files; skip git add when there are none.
+unalias gad 2>/dev/null
+gad() {
+    local -a files
+    files=("${(@f)$(git ls-files --deleted)}")
+    (( ${#files} )) || return 0
+    git add -- "${files[@]}"
+}
 
 # Per-repo override: git config dotfiles.mainBranch <name>
 if (( ! $+functions[_omz_git_main_branch] )); then
