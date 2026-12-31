@@ -57,6 +57,25 @@ sudo timedatectl set-timezone America/Los_Angeles
 
 # SEL domain only
 if [ -n "$IS_SEL" ]; then
+  # When SSSD starts PAC in its monitor, do not also launch the socket responder.
+  if systemctl is-active --quiet sssd.service; then
+    sssd_main_pid=$(systemctl show --property=MainPID --value sssd.service)
+    if pgrep -x -P "$sssd_main_pid" sssd_pac >/dev/null; then
+      sudo systemctl mask --now sssd-pac.socket
+      sudo systemctl reset-failed sssd-pac.service sssd-pac.socket
+    fi
+  fi
+
+  # System services don't read /etc/environment, so fwupd-refresh times out
+  # reaching LVFS without the corporate proxy.
+  fwupd_dropin=/etc/systemd/system/fwupd-refresh.service.d/proxy.conf
+  if [ ! -f "$fwupd_dropin" ]; then
+    sudo mkdir -p "$(dirname "$fwupd_dropin")"
+    printf '[Service]\nEnvironmentFile=-/etc/environment\n' | sudo tee "$fwupd_dropin" >/dev/null
+    sudo systemctl daemon-reload
+    sudo systemctl reset-failed fwupd-refresh.service
+  fi
+
   if ! is_installed code; then
     # The .deb also registers Microsoft's apt repo for future updates
     tmp=$(mktemp --suffix=.deb)
