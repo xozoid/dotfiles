@@ -25,6 +25,19 @@ _gco() {
 }
 compdef _gco gco
 
+# Complete origin's remote-tracking branches without the remote prefix.
+unalias gpod 2>/dev/null
+gpod() { git push origin --delete "$@" }
+_gpod() {
+  local branch
+  local -a branches
+  for branch in ${(f)"$(git for-each-ref --format='%(if)%(symref)%(then)%(else)%(refname:lstrip=3)%(end)' refs/remotes/origin/ 2>/dev/null)"}; do
+    [[ -n $branch ]] && branches+=("$branch")
+  done
+  compadd -- "${branches[@]}"
+}
+compdef _gpod gpod
+
 unalias gcO 2>/dev/null
 gcO() {
   local arg remote local_branch
