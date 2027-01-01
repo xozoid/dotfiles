@@ -1,14 +1,17 @@
 ---
 name: pytest-conventions
 description: >
-  pytest file layout and naming conventions. Use when creating, organizing, or
-  reviewing test files for any Python project.
+  pytest layout, parameterization, fixture, and assertion conventions. Use when
+  creating, organizing, or reviewing test files for any Python project.
 ---
 
 ## Test file layout
 
-Mirror the source tree under `tests/`. Each source file gets at least one test
-file named for its module with the `test_` prefix. Strip leading underscores
+Mirror the source tree under `tests/`. Keep an existing source-aligned path;
+move or split it only to correct ownership or separate cohesive topics. A root
+module such as `pkg/crud.py` maps to `tests/test_crud.py` without another directory.
+Each source file gets at least one test file named for its module with the
+`test_` prefix. Strip leading underscores
 from a private module's name when the resulting name is unambiguous.
 Coverage-isolate resolves this name automatically. Use `test_base.py` for
 `_base.py` and avoid `test__base.py`. If stripping underscores would give
@@ -74,12 +77,14 @@ def test_deposit_increases_balance(account: Account) -> None:
 ```
 
 - **Arrange**: set up fixtures, state, and inputs
-- **Act**: call the single thing under test — one call only
+- **Act**: perform the single behavior under test
 - **Assert**: verify the outcome; multiple assertions are fine if they all check
   the same logical result
 
-Never put two Act calls in one test. If you need to verify two behaviors, write
-two tests.
+Split independent behaviors into separate tests. Setup calls and reads or
+queries used to observe an effect are not additional Acts merely because they
+are calls. Do not introduce wrappers just to hide calls from the test body, or
+temporary variables solely to make AAA phases occupy separate lines.
 
 ### One assert per value
 
@@ -140,9 +145,13 @@ def test_write_over_cell_limit_raises() -> None:
 
 ### Deduplicating Arrange with fixtures
 
-When multiple tests share the same setup, extract it into a fixture instead of
-repeating it inline. Prefer fixtures over local helper functions or setup in the
-test body.
+Use fixtures when they remove repeated setup or manage a resource lifetime.
+Keep one-use setup local when extraction adds indirection. Prefer a fixture
+returning the arranged value; return a factory only when tests need to create
+multiple or differently configured instances, or creation timing is under test.
+For setup driven by test inputs,
+use fixture dependencies on those parameters or indirect parameterization when
+that is clearer than a callable wrapper.
 
 ```python
 @pytest.fixture
@@ -189,7 +198,13 @@ def test_deposit_increases_balance(
     assert funded_account.balance == expected
 ```
 
-Prefer parametrize over copying nearly-identical test functions.
+Prefer parametrize over copying nearly-identical test functions. Parameterize
+independent dimensions separately, such as operand direction and value cases;
+do not duplicate every row to encode their Cartesian product. Keep correlated
+inputs and expectations in the same row. Share lifecycle
+contract tests across entry points when the same operation and assertions apply,
+keeping them under the module that owns the behavior. Keep assertions visible;
+a generic evaluator is useful only if it simplifies the complete tests.
 
 ### Reuse existing fixtures first
 

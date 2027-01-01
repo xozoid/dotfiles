@@ -19,11 +19,15 @@ MAY add docstrings to:
 
 ## What to document in `tests`
 
-DO add docstrings to:
+Document fixtures, classes, and helpers when their intent, contract, lifecycle,
+or surprising setup is not clear from the name, signature, and body. Explain
+why a fixture commits, changes precision, or needs unusual cleanup when that
+matters to the test.
 
-- pytest fixtures
-- Classes (including TypedDicts, enums, dataclasses)
-- Regular helper functions
+Omit docstrings that only restate a name, enumerate already typed fields, or
+repeat what a short body shows. Do not add documentation-only churn to a test
+rewrite. Keep useful explanations and follow explicit project docstring or
+lint requirements; do not weaken checks to omit required documentation.
 
 Do NOT add docstrings to:
 
