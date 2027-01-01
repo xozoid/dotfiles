@@ -216,6 +216,21 @@ same thing locally.
 Request a fixture as a test parameter. Use `@pytest.mark.usefixtures` only for
 fixtures needed for a side effect whose value the test never reads.
 
+### Fixture modules and helpers
+
+Keep fixture definitions in the nearest applicable `conftest.py`, alongside any
+pytest hooks. Put supporting classes, custom types, builders, and substantial
+helper logic in a sibling `helpers.py`. Import those helpers into `conftest.py`
+or tests as needed; tests must not import helpers or types from `conftest.py`.
+Keep simple setup directly in the fixture instead of extracting trivial bodies
+into a helper module.
+
+Add shared fixtures when tests need repeated setup or resource management. Avoid
+a catalog of unused random-value or current-date fixtures. Prefer explicit,
+deterministic inputs, and add factories or clock-control fixtures when the tests
+need their behavior. Reuse an existing data-directory fixture instead of adding
+an alias for the same path.
+
 ### Test data: inline short, files for long
 
 Put short input (about 20 lines or fewer, TOML, CSV, JSON, HTML, AsciiDoc,
