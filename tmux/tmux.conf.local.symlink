@@ -348,6 +348,10 @@ tmux_conf_copy_to_os_clipboard=false
 # -- user customizations -------------------------------------------------------
 # this is the place to override or undo settings
 
+# Build project windows from ~/.localrc configuration. The fixed hook slot
+# avoids stacking callbacks on config reload.
+set-hook -g session-created[1000] 'run-shell -b "zsh \"\${DOTFILES:-\$HOME/.dotfiles}/bin/tmux-dev\" #{q:session_id}"'
+
 # -- tchat ---------------------------------------------------------------------
 if-shell '[ -x /home/braddavi/Code/playground/.venv/bin/tchat ]' {
   set-hook -g after-select-window 'run-shell -b "/home/braddavi/Code/playground/.venv/bin/tchat sync"'

@@ -1,0 +1,181 @@
+#!/usr/bin/env zsh
+
+usage() {
+  print -u2 'usage: tmux-dev [session-id]'
+  exit 2
+}
+
+(( $# <= 1 )) || usage
+
+if [[ -r "$HOME/.localrc" ]]; then
+  source "$HOME/.localrc"
+fi
+
+setopt errexit nounset pipefail
+
+(( ${+TMUX_DEV_PROJECTS} )) || typeset -ga TMUX_DEV_PROJECTS=(dotfiles dotfiles)
+(( ${+TMUX_DEV_COLUMNS} )) || typeset -ga TMUX_DEV_COLUMNS=(1 1)
+(( ${+TMUX_DEV_RROWS} )) || typeset -ga TMUX_DEV_RROWS=(2 1 1)
+(( ${+TMUX_DEV_COMMANDS} )) || typeset -ga TMUX_DEV_COMMANDS=(nvim '' '' '')
+
+if (( ${#TMUX_DEV_PROJECTS} == 0 )); then
+  exit 0
+fi
+
+if (( ${#TMUX_DEV_PROJECTS} % 2 != 0 )); then
+  print -u2 'tmux-dev: TMUX_DEV_PROJECTS must contain alternating labels and directories'
+  exit 2
+fi
+
+if (( ${#TMUX_DEV_COLUMNS} != 2 )); then
+  print -u2 'tmux-dev: TMUX_DEV_COLUMNS must contain exactly two positive integers'
+  exit 2
+fi
+
+positive_weight() {
+  [[ "$1" == <-> && "$1" == *[1-9]* ]] || return 1
+  # Keep arithmetic bounded while allowing substantially more precision than
+  # tmux can display in a terminal-sized pane.
+  (( 10#$1 <= 1000000 ))
+}
+
+for weight in "${TMUX_DEV_COLUMNS[@]}" "${TMUX_DEV_RROWS[@]}"; do
+  if ! positive_weight "$weight"; then
+    print -u2 "tmux-dev: layout weights must be positive integers (got ${(q)weight})"
+    exit 2
+  fi
+done
+
+if (( ${#TMUX_DEV_RROWS} == 0 )); then
+  print -u2 'tmux-dev: TMUX_DEV_RROWS must contain at least one positive integer'
+  exit 2
+fi
+
+projects_root=${PROJECTS:-}
+if [[ -z $projects_root || ! -d $projects_root ]]; then
+  print -u2 'tmux-dev: PROJECTS must name an existing directory'
+  exit 2
+fi
+
+root=${projects_root:A}
+if (( $# == 1 )) && [[ -n $1 ]]; then
+  session_id=$1
+else
+  session_id=$(tmux display-message -p '#{session_id}') || {
+    print -u2 'tmux-dev: run inside a tmux session or pass a session id'
+    exit 2
+  }
+fi
+
+if ! tmux has-session -t "$session_id" 2>/dev/null; then
+  print -u2 "tmux-dev: no such session: ${(q)session_id}"
+  exit 2
+fi
+
+# The session-created hook runs asynchronously. A server-scoped wait-for lock
+# also makes a manual `tmux-dev` invocation safe while that hook is running.
+lock_channel="tmux-dev-${session_id}"
+tmux wait-for -L "$lock_channel"
+trap 'tmux wait-for -U "$lock_channel" >/dev/null 2>&1 || true' EXIT
+
+if ! tmux has-session -t "$session_id" 2>/dev/null; then
+  print -u2 "tmux-dev: no such session: ${(q)session_id}"
+  exit 2
+fi
+
+window_has_label() {
+  local requested=$1 window_id stored
+  for window_id in "${(@f)$(tmux list-windows -t "$session_id" -F '#{window_id}')}"; do
+    stored=$(tmux show-options -wqv -t "$window_id" @tmux-dev-label 2>/dev/null || true)
+    [[ $stored == "$requested" ]] && return 0
+  done
+  return 1
+}
+
+integer left_weight right_weight total_columns right_percent
+left_weight=$(( 10#${TMUX_DEV_COLUMNS[1]} ))
+right_weight=$(( 10#${TMUX_DEV_COLUMNS[2]} ))
+total_columns=$(( left_weight + right_weight ))
+right_percent=$(( (right_weight * 100 + total_columns / 2) / total_columns ))
+if (( right_percent < 1 || right_percent > 99 )); then
+  print -u2 'tmux-dev: column weights cannot produce two visible panes'
+  exit 2
+fi
+
+integer row_total=0
+for weight in "${TMUX_DEV_RROWS[@]}"; do
+  row_total=$(( row_total + 10#$weight ))
+done
+
+typeset -a created_windows=()
+integer project_index=1 pane_index
+while (( project_index <= ${#TMUX_DEV_PROJECTS} )); do
+  label=${TMUX_DEV_PROJECTS[$project_index]}
+  dirname=${TMUX_DEV_PROJECTS[$((project_index + 1))]}
+  project_index=$(( project_index + 2 ))
+
+  if [[ -z $label || -z $dirname ]]; then
+    print -u2 'tmux-dev: project labels and directories must be nonempty'
+    exit 2
+  fi
+
+  project_dir="${root}/${dirname}"
+  if [[ ! -d $project_dir ]]; then
+    print -u2 "tmux-dev: project directory does not exist: ${(q)project_dir}"
+    exit 2
+  fi
+  project_dir=${project_dir:A}
+
+  if window_has_label "$label"; then
+    continue
+  fi
+
+  window_id=$(tmux new-window -d -P -F '#{window_id}' -t "$session_id:" \
+    -n "$label" -c "$project_dir") || exit 1
+  tmux set-option -w -t "$window_id" automatic-rename off
+  tmux set-option -w -t "$window_id" @tmux-dev-label "$label"
+
+  left_pane=$(tmux display-message -p -t "$window_id" '#{pane_id}')
+  right_pane=$(tmux split-window -d -h -p "$right_percent" -P -F '#{pane_id}' \
+    -t "$window_id" -c "$project_dir") || {
+      tmux kill-window -t "$window_id"
+      exit 1
+    }
+  integer remaining_weight=$row_total remainder_weight remainder_percent
+  typeset -a right_panes=()
+  remainder_pane=$right_pane
+  for (( pane_index = 1; pane_index < ${#TMUX_DEV_RROWS}; pane_index++ )); do
+    row_weight=$(( 10#${TMUX_DEV_RROWS[$pane_index]} ))
+    remainder_weight=$(( remaining_weight - row_weight ))
+    remainder_percent=$(( (remainder_weight * 100 + remaining_weight / 2) / remaining_weight ))
+    if (( remainder_percent < 1 || remainder_percent > 99 )); then
+      tmux kill-window -t "$window_id"
+      print -u2 'tmux-dev: row weights cannot produce visible panes'
+      exit 2
+    fi
+    new_remainder=$(tmux split-window -d -v -p "$remainder_percent" -P -F '#{pane_id}' \
+      -t "$remainder_pane" -c "$project_dir") || {
+        tmux kill-window -t "$window_id"
+        exit 1
+      }
+    right_panes+=("$remainder_pane")
+    remainder_pane=$new_remainder
+    remaining_weight=$remainder_weight
+  done
+  right_panes+=("$remainder_pane")
+
+  typeset -a pane_ids=("$left_pane" "${right_panes[@]}")
+  for (( pane_index = 1; pane_index <= ${#pane_ids}; pane_index++ )); do
+    command=${TMUX_DEV_COMMANDS[$pane_index]-}
+    if [[ -n $command ]]; then
+      tmux send-keys -l -t "${pane_ids[$pane_index]}" -- "$command"
+      tmux send-keys -t "${pane_ids[$pane_index]}" Enter
+    fi
+  done
+
+  created_windows+=("$window_id")
+done
+
+if (( ${#created_windows} > 0 )); then
+  tmux select-window -t "${created_windows[1]}"
+fi

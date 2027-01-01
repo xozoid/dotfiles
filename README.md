@@ -36,14 +36,13 @@ There's a few special files in the hierarchy.
   not `.zsh`. Installers run in alphabetical order unless a `# requires: topic`
   header declares other topics as prerequisites, which then run first. An
   installer run alone checks its prerequisites with `require_cmd` and names the
-  installer to run first. They are logged to `install.log` and
-  skipped if they succeeded within the last 24 hours
-  (`script/install --force` runs them all). `script/install --list` prints the
-  planned order without running installers. Platform checks live in
-  `script/env.sh`, which every installer sources so it also works when run
-  alone. It loads `~/.localrc` and exports `IS_WSL` and `IS_SEL`. Work-network
-  steps run only when `~/.localrc` exports `SEL_AD_DOMAIN` and the related
-  `SEL_*` values.
+  installer to run first. They are logged to `install.log` and skipped if they
+  succeeded within the last 24 hours (`script/install --force` runs them all).
+  `script/install --list` prints the planned order without running installers.
+  Platform checks live in `script/env.sh`, which every installer sources so it
+  also works when run alone. It loads `~/.localrc` and exports `IS_WSL` and
+  `IS_SEL`. Work-network steps run only when `~/.localrc` exports
+  `SEL_AD_DOMAIN` and the related `SEL_*` values.
 - **topic/.nowsl**: A topic containing a `.nowsl` file is skipped on WSL: its
   `install.sh` isn't run and its `*.symlink`/`*.config_symlink` files aren't
   linked. Use it for desktop or hardware topics that belong on the Windows side.
@@ -51,6 +50,49 @@ There's a few special files in the hierarchy.
   `$HOME`. This is so you can keep all of those versioned in your dotfiles but
   still keep those autoloaded files in your home directory. These get symlinked
   in when you run `script/bootstrap`.
+
+## tmux development windows
+
+New tmux sessions open a `dotfiles` window in `$PROJECTS/dotfiles`. Override the
+project list in `~/.localrc` with alternating window labels and directories
+relative to `$PROJECTS`:
+
+```zsh
+export PROJECTS="$HOME/Code"
+TMUX_DEV_PROJECTS=(
+  api backend
+  web frontend
+)
+```
+
+Project directories must already exist. Set `TMUX_DEV_PROJECTS=()` to disable
+project windows.
+
+Each window starts in its project directory with equal left and right columns.
+The right column has three panes, sized 2:1:1 from top to bottom. The left pane
+starts `nvim`; the right panes start with idle shells. Commands are typed into
+normal shells with tmux `send-keys`, so exiting a command returns to the shell.
+
+Override the layout weights and startup commands in `~/.localrc`:
+
+```zsh
+TMUX_DEV_COLUMNS=(1 1)          # left and right width weights
+TMUX_DEV_RROWS=(2 1 1)          # right pane height weights; one or more entries
+TMUX_DEV_COMMANDS=(
+  nvim                        # left
+  ''                          # top right
+  'git status'                # middle right
+  ''                          # bottom right
+)
+```
+
+Weights must be positive integers. Commands follow pane order: left, then right
+from top to bottom. Empty commands leave a shell idle; set the first command to
+`''` to disable `nvim`. Missing command entries leave those panes idle.
+
+Reattaching or reloading tmux does not recreate the windows. Run `tmux-dev`
+inside a session to add configured projects manually; existing generated project
+windows are skipped. Existing windows are left in place.
 
 ## time tracking
 
