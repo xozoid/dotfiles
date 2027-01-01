@@ -91,8 +91,8 @@ from top to bottom. Empty commands leave a shell idle; set the first command to
 `''` to disable `nvim`. Missing command entries leave those panes idle.
 
 Reattaching or reloading tmux does not recreate the windows. Run `tmux-dev`
-inside a session to add configured projects manually; existing generated project
-windows are skipped. Existing windows are left in place.
+inside a session to rebuild the configured project windows. The new windows
+replace the session’s existing windows.
 
 ## time tracking
 

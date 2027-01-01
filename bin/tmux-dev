@@ -83,14 +83,8 @@ if ! tmux has-session -t "$session_id" 2>/dev/null; then
   exit 2
 fi
 
-window_has_label() {
-  local requested=$1 window_id stored
-  for window_id in "${(@f)$(tmux list-windows -t "$session_id" -F '#{window_id}')}"; do
-    stored=$(tmux show-options -wqv -t "$window_id" @tmux-dev-label 2>/dev/null || true)
-    [[ $stored == "$requested" ]] && return 0
-  done
-  return 1
-}
+# Keep the existing windows until the replacement layout has been created.
+typeset -a previous_windows=("${(@f)$(tmux list-windows -t "$session_id" -F '#{window_id}')}")
 
 integer left_weight right_weight total_columns right_percent
 left_weight=$(( 10#${TMUX_DEV_COLUMNS[1]} ))
@@ -125,10 +119,6 @@ while (( project_index <= ${#TMUX_DEV_PROJECTS} )); do
     exit 2
   fi
   project_dir=${project_dir:A}
-
-  if window_has_label "$label"; then
-    continue
-  fi
 
   window_id=$(tmux new-window -d -P -F '#{window_id}' -t "$session_id:" \
     -n "$label" -c "$project_dir") || exit 1
@@ -178,4 +168,7 @@ done
 
 if (( ${#created_windows} > 0 )); then
   tmux select-window -t "${created_windows[1]}"
+  for window_id in "${previous_windows[@]}"; do
+    tmux kill-window -t "$window_id"
+  done
 fi
