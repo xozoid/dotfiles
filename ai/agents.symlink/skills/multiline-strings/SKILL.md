@@ -23,8 +23,9 @@ Applies to every triple-quoted data string. It does not apply to docstrings.
 
 ## Placement
 
-Keep the text at column zero so it matches the file it stands in for. Pass it
-straight to a call when it is the only argument:
+Prefer indenting the text with the surrounding code and dedenting it. If that
+would make lines too long, put the text at column zero instead. Pass it straight
+to a call when it is the only argument:
 
 ```python
 result = scan("""\
@@ -35,10 +36,9 @@ assert True
 
 ## dedent
 
-Sometimes `textwrap.dedent("""\ ... """)` reads better, such as when the text
-sits inside a deeply nested expression (parametrize rows) and column zero would
-break the visual structure. Prefer column zero by default and use `dedent` when
-indentation is clearly clearer. Keep the `\` after the quotes in both forms.
+Use `textwrap.dedent("""\ ... """)` for indented text unless the caller already
+dedents it. Keep the `\` after the quotes whether the text is indented or at
+column zero.
 
 ## Adjacent literals
 
